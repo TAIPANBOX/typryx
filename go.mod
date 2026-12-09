@@ -2,8 +2,8 @@ module github.com/TAIPANBOX/typryx
 
 go 1.27
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require github.com/TAIPANBOX/agent-stack-go/v2 v2.0.3
 
-require github.com/gowebpki/jcs v1.0.1 // indirect
+require github.com/gowebpki/jcs v1.0.2 // indirect
