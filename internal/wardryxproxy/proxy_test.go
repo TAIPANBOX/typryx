@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -682,6 +683,9 @@ func TestALargeBodyTheRuleDoesNotShortenIsRefusedAsWardryxWould(t *testing.T) {
 		// refuse.
 		"padding and no args": decideBody(`,"tool_call":{"name":"t"}` + strings.Repeat(" ", wardryxproxy.MaxBufferedBodyBytes)),
 		"padding and no name": decideBody(`,"tool_call":{"arguments":{"a":1}}` + strings.Repeat(" ", wardryxproxy.MaxBufferedBodyBytes)),
+		// A marker that is not true, on arguments over the cap: no rule shortens
+		// it, and wardryx refuses arguments that large.
+		"an odd marker on arguments over the cap": decideBody(`,"tool_call":{"name":"t","arguments_truncated":"yes","arguments":{"x":"` + big + `"}}`),
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t, rigOpts{back: destructive()})
@@ -690,6 +694,34 @@ func TestALargeBodyTheRuleDoesNotShortenIsRefusedAsWardryxWould(t *testing.T) {
 				t.Fatalf("status %d, wardryx received %d request(s)", resp.StatusCode, len(r.up.all()))
 			}
 		})
+	}
+}
+
+// failingBody gives what its reader holds and then fails, as a caller that
+// goes away mid-request.
+type failingBody struct {
+	r io.Reader
+}
+
+func (f *failingBody) Read(p []byte) (int, error) {
+	n, err := f.r.Read(p)
+	if err == io.EOF {
+		return n, errors.New("connection reset")
+	}
+	return n, err
+}
+
+// A large body whose read fails part way is a 400, never forwarded.
+func TestALargeBodyThatCannotBeReadIsA400(t *testing.T) {
+	r := newRig(t, rigOpts{back: destructive()})
+	head := decideBody(toolCall(argsOfSize(2 << 20)))
+	// Past the part read whole, so the failure lands in the scan.
+	req := httptest.NewRequest("POST", "/v1/decide", &failingBody{bytes.NewReader(head[:wardryxproxy.MaxBufferedBodyBytes+256<<10])})
+	req.Header.Set("Authorization", bearerMarker)
+	rec := httptest.NewRecorder()
+	r.p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || len(r.up.all()) != 0 {
+		t.Fatalf("status %d, wardryx received %d request(s)", rec.Code, len(r.up.all()))
 	}
 }
 

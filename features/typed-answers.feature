@@ -760,6 +760,24 @@ Feature: Typed answers, as an option a customer adds to the stack
     When the scanner reads it
     Then the earlier call's arguments are not taken as the body's
 
+  # @test:TestTheScannerStopsAtItsOutputLimitAtEveryByte
+  Scenario: The scanner never keeps more of a large body than its bound
+    Given a body holding every kind of JSON value, and every output bound short of its length
+    When the scanner reads it under each bound
+    Then it stops as too large every time, and succeeds at exactly the body's length
+
+  # @test:TestTheScannerRefusesABodyCutOffAtAnyByte
+  Scenario: A large body cut off anywhere is malformed
+    Given the same body cut off at every byte
+    When the scanner reads each piece
+    Then each is refused as malformed, never taken as a shorter body
+
+  # @test:TestALargeBodyThatCannotBeReadIsA400
+  Scenario: A large body whose read fails part way is refused
+    Given a caller that goes away part way through a large decide body
+    When the proxy reads it
+    Then the caller gets a 400 and wardryx sees nothing
+
   # @test:TestADecisionIsNotCountedWhileItsAskIsInFlight
   Scenario: An ask in flight is not counted as a decision without a signal
     Given a decision whose ask has reached the backend and not returned

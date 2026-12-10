@@ -187,12 +187,6 @@ func TestTheScannerRefusesWhatIsNotOneBoundedObject(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			_, err := scanDecide(strings.NewReader(c.body), c.limit, c.out, testArgsCap)
-			if c.name == "empty" {
-				if err == nil {
-					t.Fatal("accepted")
-				}
-				return
-			}
 			if !errors.Is(err, c.want) {
 				t.Fatalf("got %v, want %v", err, c.want)
 			}
@@ -266,5 +260,42 @@ func TestTheScannerTakesTheLastToolCallWhateverItIs(t *testing.T) {
 func TestLabelValuesAreEscaped(t *testing.T) {
 	if got := escapeLabel("a\"b\\c\nd"); got != `a\"b\\c\nd` {
 		t.Fatalf("got %s", got)
+	}
+}
+
+// richBody holds every kind of value the scanner copies: numbers in each
+// form, literals, escapes in strings and keys, empty and nested containers,
+// keys too long to be matched, and a tool call whose arguments are taken out.
+var richBody = `{"agent_id":"agent://x/y","n":[0,-0.5e+10,1E5,12.25,-7],"lit":[true,false,null],` +
+	`"s":"aé\n\/\"\\b","e":{},"a":[],"` + strings.Repeat("k", 70) + `é":1,` +
+	`"tool_call":{"name":"t","target":"s3://b","` + strings.Repeat("q", 70) + `":[[],{}],` +
+	`"arguments":{"x":[1,{"y":"zé"}],"t":true,"f":false,"z":null,"d":-1.5e-3}},"tail":0}`
+
+// Whatever byte the kept body would cross its limit at, the scanner stops
+// with errTooLarge, and at exactly its length it succeeds.
+func TestTheScannerStopsAtItsOutputLimitAtEveryByte(t *testing.T) {
+	full, err := scanDecide(strings.NewReader(richBody), 1<<20, 1<<20, testArgsCap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := reference(t, []byte(richBody)); !sameJSON(full.Body, want.Body) || !bytes.Equal(full.Args, want.Args) {
+		t.Fatalf("the rich body disagrees with encoding/json:\n got %s\nwant %s", full.Body, want.Body)
+	}
+	for limit := 0; limit < len(full.Body); limit++ {
+		if _, err := scanDecide(strings.NewReader(richBody), 1<<20, limit, testArgsCap); !errors.Is(err, errTooLarge) {
+			t.Fatalf("output limit %d of %d: got %v, want errTooLarge", limit, len(full.Body), err)
+		}
+	}
+	if _, err := scanDecide(strings.NewReader(richBody), 1<<20, len(full.Body), testArgsCap); err != nil {
+		t.Fatalf("at exactly its length: %v", err)
+	}
+}
+
+// A body cut off at any byte is malformed, never a shorter body that passes.
+func TestTheScannerRefusesABodyCutOffAtAnyByte(t *testing.T) {
+	for i := 0; i < len(richBody); i++ {
+		if _, err := scanDecide(strings.NewReader(richBody[:i]), 1<<20, 1<<20, testArgsCap); !errors.Is(err, errMalformed) {
+			t.Fatalf("cut at %d (%q): got %v, want errMalformed", i, richBody[max(0, i-10):i], err)
+		}
 	}
 }

@@ -93,7 +93,7 @@ func scanDecide(r io.Reader, limit int64, outLimit, argsCap int) (scanResult, er
 	s.r = bufio.NewReaderSize(readCounter{r, s}, 32<<10)
 	c, err := s.next()
 	if err != nil {
-		return scanResult{}, err
+		return scanResult{}, readErr(err)
 	}
 	if c != '{' {
 		return scanResult{}, errMalformed

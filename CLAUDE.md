@@ -850,6 +850,9 @@ in the plan.
     `TestTheScannerRefusesWhatIsNotOneBoundedObject`,
     `TestTheScannerKeepsNoMoreOfTheArgumentsThanTheCap`,
     `TestTheScannerTakesTheLastToolCallWhateverItIs`,
+    `TestTheScannerStopsAtItsOutputLimitAtEveryByte`,
+    `TestTheScannerRefusesABodyCutOffAtAnyByte`,
+    `TestALargeBodyThatCannotBeReadIsA400`,
     `TestTheScannerSurvivesHostileBytes` (200 seeds) in `internal/wardryxproxy`;
     gate: `scripts/caps-match.sh`, teeth in `scripts/gates-have-teeth.sh`;
     mutants named in the PR, each caught)*
