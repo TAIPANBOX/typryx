@@ -623,3 +623,91 @@ Feature: Typed answers, as an option a customer adds to the stack
     Given typryx wardryx-proxy started with the stub backend in front of a stand-in for wardryx
     When a decide request with a tool call and a health check pass through it
     Then the decide request arrives with a signal, the health check untouched, and neither the credential nor the arguments are in the output or the journal
+
+  # Run J1 on 2026-12-10 put the proxy in AWS eu-central-1 in front of the hosted
+  # Jev API: with an ask timeout of 150 ms most decisions reached wardryx without a
+  # signal. The default has to fit such a deployment, and an operator has to see
+  # the share of decisions that got no answer in time.
+
+  # @test:TestTheDefaultAskTimeoutFitsAJevCallFromAFarRegion
+  Scenario: The default ask timeout fits a backend reached from a far region
+    Given the proxy started with no ask timeout of its own
+    When its configuration is read
+    Then the ask timeout is at least twice the slowest Jev call measured from eu-central-1, and an operator's own setting still wins
+
+  # @test:TestTheSummaryCountsTheShareOfDecisionsThatGotNoSignal
+  Scenario: The proxy says what share of decisions reached wardryx without a signal
+    Given decisions that were signed, timed out, failed, or were skipped as truncated
+    When the proxy's summary is read
+    Then it counts every decision once and gives the share without a signal, the share that timed out and the share unanswered
+
+  # @test:TestAnUnreachableUpstreamIsNotCountedAsADecisionWithoutASignal
+  Scenario: A wardryx that cannot be reached is not counted as a decision without a signal
+    Given a decision signed by the proxy and a wardryx that cannot be reached
+    When the proxy's summary is read
+    Then the decision is counted as signed, and the failure to reach wardryx is left to the caller's fail mode
+
+  # @test:TestTheSummaryIsLoggedOncePerIntervalAndWarnsWhenAsksTimedOut
+  Scenario: The summary reaches the log once a minute and warns when asks run out of time
+    Given decisions arriving over several minutes, some of whose asks run out of time
+    When the proxy logs its summary
+    Then it writes at most one line a minute, a warning naming the timeout setting when an ask timed out since the last line, one more line on request, and never an argument
+
+  # @test:TestNoDecisionsMeansNoSummaryLine
+  Scenario: A proxy that saw no decision writes no summary
+    Given a proxy that only forwarded requests without a tool call
+    When it is asked for its summary
+    Then it writes nothing
+
+  # @test:TestACallersOwnDeadlineIsRecordedAsTimeoutNotCanceled
+  Scenario: An ask the proxy bounded and that ran out of time is a timeout
+    Given a caller that set its own deadline on an ask and a backend slower than that deadline
+    When the deadline passes
+    Then the ask is unanswered with the reason timeout, in the result and in the journal, not canceled
+
+  # The same run showed a call with arguments over 12 KiB refused by wardryx when
+  # it came directly, and held for a person when it came through the tokenfuse
+  # broker, which drops such arguments and marks the call. One documented rule now
+  # covers both paths.
+
+  # @test:TestArgumentsOverTheCapReachWardryxAsTheBrokerSendsThem
+  Scenario: A call with arguments over the cap reaches wardryx the same way on both paths
+    Given the same tool call once with its arguments whole and over 12 KiB, and once as the broker sends it
+    When both pass through the proxy
+    Then wardryx receives the same call both times, without arguments and marked truncated, typryx is not asked, and no argument is logged
+
+  # @test:TestArgumentsAtTheCapAreAskedAboutAndOneByteOverAreNot
+  Scenario: The cap is exact
+    Given one call whose arguments are exactly 12 KiB and one a byte over
+    When they pass through the proxy
+    Then the first is asked about and signed with its arguments as they were, and the second is sent without them
+
+  # @test:TestArgumentsAreMeasuredAndSentCompactAsTheBrokerSendsThem
+  Scenario: Arguments over the cap only because of their whitespace are sent compact
+    Given a call whose arguments fit the cap as compact JSON but not as sent
+    When it passes through the proxy, whether or not typryx answers
+    Then wardryx receives the arguments compact, as the broker sends them
+
+  # @test:TestArgumentsOverTheCapAreDroppedEvenWhenNoSignalCouldBeAdded
+  Scenario: The rule holds even when no signal could be added
+    Given a call over the cap that already carries as many signals as wardryx accepts
+    When it passes through the proxy
+    Then wardryx receives it without its arguments and with its signals as they were
+
+  # @test:TestArgumentsTooLargeForWardryxsBodyCapAreDroppedByTheSameRule
+  Scenario: Arguments too large for wardryx's own body cap follow the same rule
+    Given a call whose arguments alone are larger than wardryx accepts as a whole request
+    When it passes through the proxy
+    Then wardryx receives a small request without the arguments rather than refusing a large one
+
+  # @test:TestArgumentsOverTheCapAreDroppedHoweverTheKeyIsSpelled
+  Scenario: The arguments are found however their key is spelled
+    Given a call over the cap whose arguments key differs from the usual spelling only in case
+    When it passes through the proxy
+    Then no spelling of the arguments reaches wardryx
+
+  # @test:TestSigningNeverGrowsArgumentsThatFitTheCap
+  Scenario: Signing a call never makes its arguments larger
+    Given a call whose arguments fit the cap and are full of characters HTML escaping would expand
+    When the proxy adds a signal to it
+    Then wardryx receives the arguments byte for byte as they were sent

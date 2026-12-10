@@ -15,8 +15,18 @@ import (
 )
 
 const (
-	defaultProxyAddr         = "127.0.0.1:4330"
-	defaultProxyAskTimeoutMS = 150
+	defaultProxyAddr = "127.0.0.1:4330"
+	// defaultProxyAskTimeoutMS is the most one ask may add to a decision. It has
+	// to fit a hosted backend reached from a region far from it: run J1
+	// (2026-12-10, a node in AWS eu-central-1) timed 20 direct calls to Jev at
+	// p50 166 ms, p95 and slowest 236 ms, and typryx's own asks over 434
+	// questions the same day at p95 197 ms (224 ms for action.risk_class). With
+	// the earlier default of 150 ms, 11 of 20 decisions reached wardryx with no
+	// signal. 500 ms is about twice the slowest call measured, rounded up: room
+	// for a slower TLS handshake or a busier hour, while a backend that is down
+	// still costs a decision at most half a second. A local model answers well
+	// inside it either way. TYPRYX_PROXY_ASK_TIMEOUT_MS overrides it.
+	defaultProxyAskTimeoutMS = 500
 	maxProxyAskTimeoutMS     = 5000
 )
 
@@ -105,6 +115,7 @@ func buildProxyRuntime(pc *proxyConfig, log *slog.Logger) (*runtime, error) {
 		Keys:       pc.keys,
 		Log:        log,
 	})
+	rt.onShutdown = p.LogSummary
 	rt.server = &http.Server{
 		Addr:              pc.addr,
 		Handler:           p,

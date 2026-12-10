@@ -34,11 +34,42 @@ func TestTheProxyStartsOnLoopbackWithItsDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a minimal configuration was refused: %v", err)
 	}
-	if pc.addr != "127.0.0.1:4330" || pc.askTimeout != 150*time.Millisecond || pc.template != "action.risk_class" || pc.upstream.Host != "wardryx:8090" {
+	if pc.addr != "127.0.0.1:4330" || pc.askTimeout != 500*time.Millisecond || pc.template != "action.risk_class" || pc.upstream.Host != "wardryx:8090" {
 		t.Fatalf("defaults: addr %q, timeout %s, template %q, upstream %s", pc.addr, pc.askTimeout, pc.template, pc.upstream)
 	}
-	if _, err := buildProxyRuntime(pc, slog.New(slog.NewTextHandler(io.Discard, nil))); err != nil {
+	rt, err := buildProxyRuntime(pc, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
 		t.Fatalf("buildProxyRuntime: %v", err)
+	}
+	// The proxy's summary of decisions without a signal is written once more
+	// when the process stops, so the last minutes are not lost.
+	if rt.onShutdown == nil {
+		t.Fatal("the proxy runtime writes no summary at shutdown")
+	}
+}
+
+// The default ask timeout has to fit a Jev call made from a cloud region far
+// from the API. Run J1 (2026-12-10, a node in AWS eu-central-1) timed 20 direct
+// calls to Jev at p50 166 ms, p95 and slowest 236 ms, and with the old default
+// of 150 ms 11 of 20 decisions reached wardryx with no signal. The default is
+// about twice that slowest call, rounded up; the setting still overrides it.
+func TestTheDefaultAskTimeoutFitsAJevCallFromAFarRegion(t *testing.T) {
+	const slowestMeasured = 236 * time.Millisecond
+	proxyEnv(t, nil)
+	pc, err := loadProxyConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pc.askTimeout < 2*slowestMeasured {
+		t.Fatalf("the default ask timeout %s is under twice the slowest Jev call measured from eu-central-1 (%s)", pc.askTimeout, slowestMeasured)
+	}
+	if pc.askTimeout > time.Second {
+		t.Fatalf("the default ask timeout %s would add more than a second to a decision when the backend is down", pc.askTimeout)
+	}
+	proxyEnv(t, map[string]string{"TYPRYX_PROXY_ASK_TIMEOUT_MS": "150"})
+	pc, err = loadProxyConfig()
+	if err != nil || pc.askTimeout != 150*time.Millisecond {
+		t.Fatalf("an operator's own timeout was not kept: %v %v", pc, err)
 	}
 }
 

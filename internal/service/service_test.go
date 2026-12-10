@@ -305,6 +305,32 @@ func TestACallerThatGoesAwayIsRecordedAsCanceledNotTimeout(t *testing.T) {
 	}
 }
 
+// A caller that bounds its own ask with a deadline (the wardryx-proxy carves
+// its ask timeout out of the request this way) and sees that deadline pass has
+// a timeout, not a caller that went away: it is the slow backend an operator
+// needs to see, and a cancel would hide it.
+func TestACallersOwnDeadlineIsRecordedAsTimeoutNotCanceled(t *testing.T) {
+	tb := &backendtest.Backend{Mode: backendtest.ModeHang}
+	d := newService(t, noulTemplate("task"), tb)
+	d.Service.Timeout = time.Second // the caller's own deadline fires first
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	result, refusal := d.Service.Ask(ctx, service.Caller{AgentID: "agent://acme.example/bot"},
+		service.AskRequest{Template: "eval.outcome_met", State: json.RawMessage(`{"task":"t"}`)})
+	if refusal != nil {
+		t.Fatalf("expected an unanswered RESULT, not a refusal: %+v", refusal)
+	}
+	if !result.Unanswered || result.Reason != "timeout" {
+		t.Errorf("expected unanswered/timeout, got unanswered=%v reason=%q", result.Unanswered, result.Reason)
+	}
+	for _, e := range readEvents(t, d.JournalPath) {
+		if e.Type == "typed_unanswered" && e.Data["reason"] != "timeout" {
+			t.Errorf("the journal recorded %v", e.Data["reason"])
+		}
+	}
+}
+
 // TestBadProbabilitiesAreUnansweredNotGuessed covers the shapes of a bad
 // probability distribution that are not "empty": present, but wrong.
 func TestBadProbabilitiesAreUnansweredNotGuessed(t *testing.T) {

@@ -568,6 +568,9 @@ type runtime struct {
 	ledger  *ledger.Ledger
 	// training is nil unless TYPRYX_TRAINING_DIR named a directory.
 	training *traininglog.Log
+	// onShutdown, when set, runs once the server has stopped (the
+	// wardryx-proxy's last summary line).
+	onShutdown func()
 }
 
 // buildRuntime turns a validated config into a runnable server: it opens the
@@ -763,7 +766,11 @@ func serveRuntime(rt *runtime, log *slog.Logger) error {
 	if skipped, failed := journal.Counts(); skipped > 0 || failed > 0 {
 		log.Warn("the record is incomplete", "skipped_no_agent_id", skipped, "write_failures", failed)
 	}
-	return srv.Shutdown(ctx)
+	err := srv.Shutdown(ctx)
+	if rt.onShutdown != nil {
+		rt.onShutdown()
+	}
+	return err
 }
 
 func templatesCheck(dir string, stdout, stderr io.Writer) int {
