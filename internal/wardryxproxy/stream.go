@@ -83,11 +83,6 @@ func (c *capBuffer) WriteByte(x byte) error {
 
 func (c *capBuffer) over() bool { return c.b.Len() > c.cap }
 
-// discard is where nothing goes.
-type discard struct{}
-
-func (discard) WriteByte(byte) error { return nil }
-
 type sink interface{ WriteByte(byte) error }
 
 // scanDecide reads at most limit bytes of r (more is errTooLarge) and returns

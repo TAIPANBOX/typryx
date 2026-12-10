@@ -408,11 +408,6 @@ func setBody(r *http.Request, b []byte) {
 	r.Header.Del("Content-Length") // the transport frames the body from ContentLength
 }
 
-type readCloser struct {
-	io.Reader
-	io.Closer
-}
-
 // toolCall is the part of a tool_call this proxy reads.
 type toolCall struct {
 	Name      json.RawMessage `json:"name"`
