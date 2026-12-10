@@ -65,6 +65,8 @@ const (
 	// have accepted and dropped for their size reaches wardryx the same way from
 	// here, instead of as a body wardryx refuses with a 413.
 	MaxBodyBytes = 16 << 20
+	// MaxBufferedBodyBytes is not used yet (see the tests that define it).
+	MaxBufferedBodyBytes = 1<<20 + 64<<10
 	// MaxToolArgumentsBytes is the most compact JSON of a tool call's arguments
 	// wardryx accepts (its MaxToolArgumentsBytes, 12 KiB) and the tokenfuse
 	// broker sends (TOOL_CALL_ARGUMENTS_CAP_BYTES). Over it, the broker sends the
@@ -108,6 +110,8 @@ const (
 // Stats counts what the proxy did with decide requests it could have signed.
 // NoSignal is keyed by reason, skips included.
 type Stats struct {
+	// Decisions is not filled yet (see the tests that define it).
+	Decisions int64
 	Asked     int64
 	Signalled int64
 	NoSignal  map[string]int64

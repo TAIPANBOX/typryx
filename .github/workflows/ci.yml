@@ -71,6 +71,8 @@ jobs:
         run: ./scripts/templates-load.sh
       - name: an older server and a current model each get the request they accept
         run: ./scripts/request-shape.sh
+      - name: the proxy's limits match wardryx's and tokenfuse's own
+        run: ./scripts/caps-match.sh
       - name: the gates have teeth
         run: ./scripts/gates-have-teeth.sh
 

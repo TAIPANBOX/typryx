@@ -38,6 +38,9 @@ type proxyConfig struct {
 	upstream   *url.URL
 	askTimeout time.Duration
 	template   string
+	// metricsAddr is not read yet: this commit carries the tests that define
+	// it, so they can be seen failing in CI first.
+	metricsAddr string
 }
 
 // proxyRefuseOpenBind is door.RefuseOpenBind for the proxy: the same rule, named

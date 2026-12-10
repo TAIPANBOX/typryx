@@ -13,7 +13,7 @@ and recorded.
 ![Go 1.27](https://img.shields.io/badge/Go-1.27-4493f8)
 ![one direct dependency](https://img.shields.io/badge/direct%20dependency-one-2dd4bf)
 ![license Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-9aa7b8)
-![tests](https://img.shields.io/badge/tests-1119-brightgreen)
+![tests](https://img.shields.io/badge/tests-1165-brightgreen)
 
 </div>
 
@@ -295,7 +295,9 @@ hourly and daily caps, the ledger and the journal all apply), what risk class th
 from `tool`, `arguments` and `target` only. If it answers in time with a valid choice, one
 signal `{name: "action.risk_class", value, probability, source: "typryx", answer_id}` is
 appended to the request's `signals` and the modified body is forwarded. An error, a timeout,
-`unanswered`, a refusal or a cap forwards the original bytes untouched. A call whose arguments
+`unanswered`, a refusal or a cap forwards the original bytes untouched, except for the rule on
+arguments over wardryx's cap and the 413 for a decide body too large to forward (see [Arguments
+over wardryx's cap](#arguments-over-wardryxs-cap)). A call whose arguments
 were truncated is never asked about: classifying a tool name alone would be a guess dressed as
 an answer. The proxy counts each such call in its stats as `skipped:arguments_truncated`, exactly. It
 logs the skip with the reason and no argument: the first at once, then at most one line every
@@ -325,7 +327,7 @@ typryx wardryx-proxy          # listens on 127.0.0.1:4330
 The proxy's own settings are `TYPRYX_PROXY_ADDR` (loopback by default; a non-loopback bind with
 no `TYPRYX_KEYS` is refused unless `TYPRYX_ALLOW_OPEN_BIND=1`, as for the service),
 `TYPRYX_PROXY_UPSTREAM` (required), `TYPRYX_PROXY_ASK_TIMEOUT_MS` (default 500, the most a slow
-typryx may add to a decision; see [How long an ask may take](#how-long-an-ask-may-take)) and `TYPRYX_PROXY_TEMPLATE` (default `action.risk_class`). Every
+typryx may add to a decision; see [How long an ask may take](#how-long-an-ask-may-take)), `TYPRYX_PROXY_TEMPLATE` (default `action.risk_class`) and `TYPRYX_PROXY_METRICS_ADDR` (unset, no metrics listener). Every
 other `TYPRYX_*` variable means what it means for `typryx serve`, including the backend, the
 caps and `TYPRYX_EVENTS`. With `TYPRYX_KEYS` set the proxy requires an `X-Typryx-Key` header
 on every request and never forwards it; the journal's agent comes from that credential, as
@@ -350,32 +352,66 @@ call is marked `arguments_truncated`, typryx is not asked about it, and it is co
 truncated skip. Arguments over 12 KiB only because of their whitespace are sent compact, as the
 broker sends them. Wardryx then decides the call by name and by its `hold_if_signal` rules,
 exactly as for a call the broker cut: with `when_absent: hold` it is held for a person, and
-without it the call passes the signal rules on both paths. To see the arguments of such a call
-at all, the proxy reads a decide body up to 16 MiB (the broker's own default body bound) rather
-than wardryx's 1 MiB; a larger body is streamed through unread and wardryx answers it with its
-own 413. When the proxy adds a signal it re-encodes the body without HTML escaping, so the
-arguments the caller sent keep their size.
+without it the call passes the signal rules on both paths. A call marked `arguments_truncated:
+true` that still carries its arguments, which wardryx refuses with a 400, has the arguments
+taken out, so it too reaches wardryx as the broker sends a cut call.
+
+To see the arguments of a large call at all, the proxy accepts a decide body up to 16 MiB (the
+broker's own default body bound) rather than wardryx's 1 MiB, without holding it in memory: a
+body up to 1 MiB and 64 KiB is read whole, and a larger one is scanned as it arrives, keeping at
+most that much of the rest of the body plus 12 KiB of the arguments, whatever their size. Such
+a body goes on to wardryx under the same rule as a small one, sent compact as the broker sends
+its own. A decide body is refused at once with a 413 and never forwarded, the answer wardryx
+would give it, when it is over 16 MiB, is not a single JSON object, or is over 1 MiB and 64 KiB
+and either has no tool call with a name and arguments for the rule to apply to, or is still
+over that size once its arguments and whitespace are taken out. When the proxy adds a signal it re-encodes the
+body without HTML escaping, so the arguments the caller sent keep their size.
+
+The four limits (12 KiB of arguments, 16 signals, wardryx's 1 MiB body, the broker's 16 MiB
+body) are copies of values in wardryx and tokenfuse, and `scripts/caps-match.sh` reads both
+repositories in CI and fails when a copy no longer matches its source.
 
 ### How long an ask may take
 
 `TYPRYX_PROXY_ASK_TIMEOUT_MS` is the most one ask may add to a decision, and an ask that runs
 out of it gives no signal. Its default is 500 ms. On 2026-12-10, from a node in AWS
 eu-central-1, 20 direct calls to the hosted Jev API took 166 ms at the median and 236 ms at the
-95th percentile and at the slowest, and typryx's own asks over 434 questions the same day took
-197 ms at the 95th percentile (224 ms for `action.risk_class`). With the earlier default of
-150 ms, 11 of 20 decisions behind the proxy reached wardryx without a signal, and with
-`when_absent: hold` six of eight harmless calls went to a person; with 1,000 ms all ten
-decisions were right. 500 ms is about twice the slowest call measured, rounded up, while a
-backend that is down costs a decision at most half a second. A local model answers well within
-it. Set it lower only when the backend is close and fast.
+slowest, and typryx's own asks, 365 answers over the evaluation split the same day, took 145 ms
+at the median, 197 ms at the 95th percentile, 255 ms at the 99th and 384 ms at the slowest.
+With the earlier default of 150 ms, 11 of 20 decisions behind the proxy reached wardryx
+without a signal, and with `when_absent: hold` six of eight harmless calls went to a person;
+with 1,000 ms all ten decisions were right. 500 ms is above every one of the 385 calls
+measured, 30% above the slowest and about twice the 99th percentile, while a backend that is
+down costs a decision at most half a second. A local model answers well within it. Set it
+lower only when the backend is close and fast, and watch the timeout share below after any
+change.
 
-The proxy writes a summary line, at most once a minute while decisions arrive and once more at
-shutdown, with the decisions it could have signed (asked about or skipped), how many reached
-wardryx without a signal and why, and their shares: `no_signal_share`, `timeout_share` (asks
-that ran out of the ask timeout) and `unanswered_share` (every unanswered ask, timeouts
-included). A wardryx that cannot be reached is left out, since the caller's own fail mode
-decides those. When an ask ran out of time since the previous line, the line is a warning that
-names `TYPRYX_PROXY_ASK_TIMEOUT_MS`. The line carries counts and shares only, never anything a
+`TYPRYX_PROXY_METRICS_ADDR` (unset, off) names a second address where the proxy serves its
+counters in the Prometheus text format at `/metrics`: `typryx_proxy_decisions_total`,
+`typryx_proxy_signalled_total`, `typryx_proxy_no_signal_total{reason}` (for example
+`unanswered:timeout`, `unanswered:backend_error`, `skipped:arguments_truncated`,
+`skipped:arguments_over_cap`, `not_signed:signals_at_cap`), `typryx_proxy_asks_total`,
+`typryx_proxy_upstream_failures_total{reason}` and the gauge
+`typryx_proxy_ask_timeout_seconds`. It is its own address because every path on the proxy's
+address belongs to wardryx. The counters carry no credential and nothing a request carried, so
+the address needs no `X-Typryx-Key`; bind it where your scraper reaches it. A decision is
+counted once its outcome is known, so an ask in flight is never counted as one without a
+signal. To alert on asks that run out of time:
+
+```promql
+sum(rate(typryx_proxy_no_signal_total{reason="unanswered:timeout"}[5m]))
+  / sum(rate(typryx_proxy_decisions_total[5m])) > 0.05
+```
+
+The proxy also writes a summary line, at most once a minute while decisions arrive and once more
+at shutdown, with the decide requests that carried a tool call (asked about, skipped, or not
+signable), how many reached wardryx without a signal and why, and their shares since the start:
+`no_signal_share`, `timeout_share` (asks that ran out of the ask timeout) and
+`unanswered_share` (every unanswered ask, timeouts included). The same shares over the interval
+since the previous line are `window_no_signal_share`, `window_timeout_share` and
+`window_unanswered_share`, beside `window_decisions`. A wardryx that cannot be reached is left
+out, since the caller's own fail mode decides those. When 5% or more of the interval's
+decisions timed out, the line is a warning that names `TYPRYX_PROXY_ASK_TIMEOUT_MS`. The line carries counts and shares only, never anything a
 request carried. An ask that runs out of the proxy's timeout is recorded as `timeout`, in the
 summary and in the journal, not as `canceled`, which stays for a caller that went away.
 
@@ -1105,6 +1141,7 @@ triage.anomaly_class 6b4497aec4a78b57c2b0e0b0481faa07e34eb0b7aa8297d45c6f12f4d12
 | `TYPRYX_PROXY_UPSTREAM` | for `wardryx-proxy` | none | wardryx's base URL; absolute http/https, no userinfo, query or fragment |
 | `TYPRYX_PROXY_ASK_TIMEOUT_MS` | no | `500` | the deadline for one ask made by the proxy, 1 to 5000; see [How long an ask may take](#how-long-an-ask-may-take) |
 | `TYPRYX_PROXY_TEMPLATE` | no | `action.risk_class` | the template the proxy asks; a choice template whose fields are only `tool`, `arguments` and `target` |
+| `TYPRYX_PROXY_METRICS_ADDR` | no | none (off) | host:port where `typryx wardryx-proxy` serves its counters at `/metrics`; must differ from `TYPRYX_PROXY_ADDR`; see [How long an ask may take](#how-long-an-ask-may-take) |
 | `TYPRYX_OPENAI_URL` | when `TYPRYX_BACKEND=openai-logprobs` | none | an OpenAI-compatible base URL ending in `/v1` (e.g. `http://127.0.0.1:11434/v1` for a local Ollama); must be absolute http/https with a host and no userinfo, query, or fragment |
 | `TYPRYX_OPENAI_MODEL` | when `TYPRYX_BACKEND=openai-logprobs` | none | the model name sent with every request |
 | `TYPRYX_OPENAI_KEY_FILE` | no | none = no `Authorization` header | path to a file holding a bearer key, trimmed; never read from the environment value itself, never logged, never echoed into an error |
@@ -1186,7 +1223,7 @@ govulncheck ./...
 
 `gosec` and `govulncheck` also run in CI's `security` job; CLAUDE.md asks for them before every push.
 
-516 tests. That is the number of `func Test` functions in the suite. The badge's 1119
+534 tests. That is the number of `func Test` functions in the suite. The badge's 1119
 counts every `=== RUN` line, subtests included, and `scripts/readme-numbers.sh` measures
 both and fails if either stated number drifts. `go test ./... -race` covers every package;
 `internal/manifest` builds and starts the real binary to prove `components.json` against

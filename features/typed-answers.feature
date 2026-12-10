@@ -651,7 +651,7 @@ Feature: Typed answers, as an option a customer adds to the stack
   Scenario: The summary reaches the log once a minute and warns when asks run out of time
     Given decisions arriving over several minutes, some of whose asks run out of time
     When the proxy logs its summary
-    Then it writes at most one line a minute, a warning naming the timeout setting when an ask timed out since the last line, one more line on request, and never an argument
+    Then it writes at most one line a minute, a warning naming the timeout setting when asks timed out since the last line, one more line on request, and never an argument
 
   # @test:TestNoDecisionsMeansNoSummaryLine
   Scenario: A proxy that saw no decision writes no summary
@@ -711,3 +711,87 @@ Feature: Typed answers, as an option a customer adds to the stack
     Given a call whose arguments fit the cap and are full of characters HTML escaping would expand
     When the proxy adds a signal to it
     Then wardryx receives the arguments byte for byte as they were sent
+
+  # @test:TestATruncatedCallThatStillCarriesArgumentsGoesOnWithoutThem
+  Scenario: A call marked truncated that still carries arguments goes on without them
+    Given a tool call marked arguments_truncated true that still carries its arguments
+    When it reaches the proxy
+    Then typryx is not asked, and wardryx receives the call with the arguments taken out, as the broker sends a cut call
+
+  # @test:TestABodyOverTheBoundIsRefusedEarlyAndNeverForwarded
+  Scenario: A decide body over the broker's bound is refused and never forwarded
+    Given a decide body over 16 MiB
+    When it reaches the proxy
+    Then the caller gets a 413, wardryx sees nothing, and typryx is not asked
+
+  # @test:TestALargeBodyTheRuleDoesNotShortenIsRefusedAsWardryxWould
+  Scenario: A large body the arguments rule would not shorten is refused as wardryx would refuse it
+    Given a decide body over wardryx's body cap with no named tool call carrying arguments, whose size is not in the arguments, or that is not one JSON object
+    When it reaches the proxy
+    Then the caller gets a 413 and nothing is forwarded
+
+  # @test:TestAHugeArgumentObjectIsHandledInBoundedMemory
+  Scenario: Huge arguments are handled without holding them in memory
+    Given a tool call whose arguments are twelve megabytes
+    When the proxy handles it
+    Then wardryx receives the call with the arguments dropped and marked truncated, and the proxy allocated a small fraction of the body
+
+  # @test:TestALargeBodyFollowsTheSameRuleAsASmallOne
+  Scenario: A large body follows the same rule as a small one
+    Given large bodies whose arguments are over the cap only by whitespace, are named by an escaped key, or are marked truncated
+    When they reach the proxy
+    Then each reaches wardryx exactly as the same call in a small body would
+
+  # @test:TestTheScannerAgreesWithEncodingJSON
+  Scenario: The scanner reads a large body the way the JSON decoder reads a small one
+    Given random decide bodies with nested values, escaped keys, repeated keys and whitespace
+    When the scanner reads each and the JSON decoder reads the same
+    Then both find the same arguments and the same rest of the body
+
+  # @test:TestADecisionIsNotCountedWhileItsAskIsInFlight
+  Scenario: An ask in flight is not counted as a decision without a signal
+    Given a decision whose ask has reached the backend and not returned
+    When the proxy's counts are read
+    Then the decision is not counted yet, and once the ask ends it is counted once with its outcome
+
+  # @test:TestTheSummaryWarnsByTheIntervalsTimeoutShare
+  Scenario: The summary warns by the share of the interval's decisions that timed out
+    Given one timeout in a hundred decisions, then an interval where most asks time out
+    When the summary is logged after each interval
+    Then the first line is information and the second a warning carrying the interval's timeout share
+
+  # @test:TestTheMetricsCountDecisionsByOutcome
+  Scenario: The metrics count decisions by outcome
+    Given decisions that were signed, timed out, failed, or were skipped as truncated
+    When the metrics are read
+    Then they give the decisions, the signalled, each reason without a signal, the asks and the ask timeout, and nothing a request carried
+
+  # @test:TestTheMetricsKeepUpstreamFailuresApart
+  Scenario: A wardryx that cannot be reached has its own counter
+    Given a decision and a wardryx that cannot be reached
+    When the metrics are read
+    Then the failure is counted as an upstream failure and never as a decision without a signal
+
+  # @test:TestTheMetricsAnswerOnlyGETOnTheirPath
+  Scenario: The metrics answer only a read of their own path
+    Given the metrics handler
+    When it is asked with GET, HEAD, POST, or for another path
+    Then GET and HEAD of /metrics are answered, a POST is refused, and another path is not found
+
+  # @test:TestTheProxyMetricsAreOffUnlessAnAddressIsNamed
+  Scenario: The metrics listener is off unless an address is named
+    Given the proxy started with and without TYPRYX_PROXY_METRICS_ADDR
+    When its runtime is built
+    Then there is no metrics listener without the variable, and with it the counters are served on that address and named in the boot line
+
+  # @test:TestAnUnusableMetricsAddressRefusesToStartNamingTheVariable
+  Scenario: An unusable metrics address refuses to start
+    Given TYPRYX_PROXY_METRICS_ADDR that is not host:port, has a bad port, or is the proxy's own address
+    When the proxy starts
+    Then it refuses with exit 2 naming the variable
+
+  # @test:TestTheProxyServesItsMetricsOnTheirOwnAddress
+  Scenario: The real proxy serves its metrics on their own address
+    Given the built binary started with a metrics address and a decide request signed through it
+    When the metrics address is read
+    Then it counts one decision, one signalled and one ask, and shows no credential and no argument

@@ -571,6 +571,8 @@ type runtime struct {
 	// onShutdown, when set, runs once the server has stopped (the
 	// wardryx-proxy's last summary line).
 	onShutdown func()
+	// metrics is not built yet (see the tests that define it).
+	metrics *http.Server
 }
 
 // buildRuntime turns a validated config into a runnable server: it opens the
