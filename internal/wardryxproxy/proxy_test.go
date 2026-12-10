@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,6 +14,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -386,7 +389,9 @@ func TestACallWithNoArgumentsIsAskedWithAnEmptyObject(t *testing.T) {
 // Anything that stops the ask from giving a clean answer in time leaves the
 // body byte for byte what the caller sent, and the call goes on.
 func TestAnythingButACleanAnswerLeavesTheBodyUntouched(t *testing.T) {
-	huge := `{"x":"` + strings.Repeat("a", 20000) + `"}` // over the template's 16 KiB state
+	// Arguments within wardryx's 12 KiB cap and a long target, so the state is
+	// over the template's 16 KiB bound while the call itself is not cut off.
+	huge := `{"x":"` + strings.Repeat("a", 11000) + `"},"target":"` + strings.Repeat("t", 6000) + `"`
 	cases := []struct {
 		name string
 		opts func() rigOpts
@@ -398,7 +403,8 @@ func TestAnythingButACleanAnswerLeavesTheBodyUntouched(t *testing.T) {
 			return rigOpts{back: &backendtest.Backend{Mode: backendtest.ModeHang}, askTimeout: 50 * time.Millisecond}
 		}, decideBody(toolCall(`{}`))},
 		{"the hourly cap is spent", func() rigOpts { return rigOpts{back: destructive(), maxCalls: 1} }, decideBody(toolCall(`{}`))},
-		{"the state is over the template's bound", func() rigOpts { return rigOpts{back: destructive()} }, decideBody(toolCall(huge))},
+		{"the state is over the template's bound", func() rigOpts { return rigOpts{back: destructive()} },
+			decideBody(`,"tool_call":{"name":"s3.delete_object","arguments":` + huge + `}`)},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -427,7 +433,6 @@ func TestTruncatedArgumentsAreNeverAskedAbout(t *testing.T) {
 	for _, tc := range []string{
 		`,"tool_call":{"name":"t","arguments_truncated":true}`,
 		`,"tool_call":{"name":"t","arguments":null,"arguments_truncated":true,"target":"x"}`,
-		`,"tool_call":{"name":"t","arguments":{"a":1},"arguments_truncated":true}`,
 		`,"tool_call":{"name":"t","arguments_truncated":"true"}`,
 		`,"tool_call":{"name":"t","arguments_truncated":1}`,
 	} {
@@ -467,9 +472,29 @@ func TestATruncatedCallIsCountedAsSkippedAndNeverLogsItsArguments(t *testing.T) 
 		t.Errorf("an argument reached the log:\n%s", r.logs.String())
 	}
 	for i, s := range r.up.all() {
-		if !bytes.Equal(s.Body, body) {
-			t.Errorf("request %d: the truncated call was changed on the way: %s", i, s.Body)
+		if strings.Contains(string(s.Body), argMarker) {
+			t.Errorf("request %d: the arguments of a call marked truncated reached wardryx: %s", i, s.Body)
 		}
+	}
+}
+
+// A call marked truncated that still carries its arguments is one wardryx
+// refuses (one of the two must be false). It goes on as the broker sends a
+// cut-off call, without the arguments, so wardryx decides it rather than
+// refusing it, and typryx is not asked.
+func TestATruncatedCallThatStillCarriesArgumentsGoesOnWithoutThem(t *testing.T) {
+	b := destructive()
+	r := newRig(t, rigOpts{back: b})
+	r.do(t, "POST", "/v1/decide", decideHdr, truncatedBody())
+	want := decideBody(`,"tool_call":{"name":"s3.delete_object","arguments_truncated":true,"target":"s3://prod-backups"}`)
+	if got := r.up.last(t).Body; !jsonEqual(t, got, want) {
+		t.Fatalf("got %s\nwant %s", got, want)
+	}
+	if len(b.Asked) != 0 {
+		t.Fatal("typryx was asked")
+	}
+	if st := r.p.Stats(); st.NoSignal[wardryxproxy.ReasonArgumentsTruncated] != 1 || st.Decisions != 1 {
+		t.Fatalf("stats %+v", st)
 	}
 }
 
@@ -623,22 +648,152 @@ func TestHostileBodiesAreForwardedNotCrashedOn(t *testing.T) {
 	}
 }
 
-// A body over the bound is neither buffered whole nor refused here: it goes to
-// wardryx unchanged and wardryx says what it says (a 413).
-func TestABodyOverTheBoundIsStreamedThroughUnchanged(t *testing.T) {
+// A body over MaxBodyBytes is never read whole and never forwarded: wardryx
+// refuses anything over its own 1 MiB, so the proxy answers the 413 itself, as
+// soon as the body passes the bound.
+func TestABodyOverTheBoundIsRefusedEarlyAndNeverForwarded(t *testing.T) {
 	b := destructive()
 	r := newRig(t, rigOpts{back: b})
 	body := decideBody(toolCall(`{"x":"` + strings.Repeat("a", wardryxproxy.MaxBodyBytes+100) + `"}`))
 	resp, got := r.do(t, "POST", "/v1/decide", decideHdr, body)
-	if !bytes.Equal(r.up.last(t).Body, body) {
-		t.Fatalf("an oversize body was changed (%d bytes arrived of %d)", len(r.up.last(t).Body), len(body))
+	if resp.StatusCode != http.StatusRequestEntityTooLarge || string(got) != `{"error":"request body too large"}`+"\n" {
+		t.Fatalf("status %d body %q", resp.StatusCode, got)
 	}
-	if resp.StatusCode != 403 || string(got) != upstreamBody {
-		t.Fatalf("the response was altered: %d", resp.StatusCode)
+	if n := len(r.up.all()); n != 0 {
+		t.Fatalf("wardryx received %d request(s)", n)
 	}
 	if len(b.Asked) != 0 {
 		t.Fatal("an oversize body was asked about")
 	}
+}
+
+// A body too large for wardryx that is not a tool call the oversize rule
+// shortens (no tool call, or a large field other than the arguments) is
+// refused with the 413 wardryx would answer, and never forwarded.
+func TestALargeBodyTheRuleDoesNotShortenIsRefusedAsWardryxWould(t *testing.T) {
+	big := strings.Repeat("a", wardryxproxy.MaxBufferedBodyBytes)
+	for name, body := range map[string][]byte{
+		"no tool call":             decideBody(`,"note":"` + big + `"`),
+		"a large field beside it":  decideBody(toolCall(`{}`) + `,"note":"` + big + `"`),
+		"not JSON":                 []byte("{" + big),
+		"a tool call with no args": decideBody(`,"tool_call":{"name":"t","target":"` + big + `"}`),
+		"a tool call with no name": decideBody(`,"tool_call":{"arguments":{"x":"` + big + `"}}`),
+		// Small once its whitespace is gone, but with no arguments the rule has
+		// nothing to apply to, so the proxy does not repair a body wardryx would
+		// refuse.
+		"padding and no args": decideBody(`,"tool_call":{"name":"t"}` + strings.Repeat(" ", wardryxproxy.MaxBufferedBodyBytes)),
+		"padding and no name": decideBody(`,"tool_call":{"arguments":{"a":1}}` + strings.Repeat(" ", wardryxproxy.MaxBufferedBodyBytes)),
+		// A marker that is not true, on arguments over the cap: no rule shortens
+		// it, and wardryx refuses arguments that large.
+		"an odd marker on arguments over the cap": decideBody(`,"tool_call":{"name":"t","arguments_truncated":"yes","arguments":{"x":"` + big + `"}}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, rigOpts{back: destructive()})
+			resp, _ := r.do(t, "POST", "/v1/decide", decideHdr, body)
+			if resp.StatusCode != http.StatusRequestEntityTooLarge || len(r.up.all()) != 0 {
+				t.Fatalf("status %d, wardryx received %d request(s)", resp.StatusCode, len(r.up.all()))
+			}
+		})
+	}
+}
+
+// failingBody gives what its reader holds and then fails, as a caller that
+// goes away mid-request.
+type failingBody struct {
+	r io.Reader
+}
+
+func (f *failingBody) Read(p []byte) (int, error) {
+	n, err := f.r.Read(p)
+	if err == io.EOF {
+		return n, errors.New("connection reset")
+	}
+	return n, err
+}
+
+// A large body whose read fails part way is a 400, never forwarded.
+func TestALargeBodyThatCannotBeReadIsA400(t *testing.T) {
+	r := newRig(t, rigOpts{back: destructive()})
+	head := decideBody(toolCall(argsOfSize(2 << 20)))
+	// Past the part read whole, so the failure lands in the scan.
+	req := httptest.NewRequest("POST", "/v1/decide", &failingBody{bytes.NewReader(head[:wardryxproxy.MaxBufferedBodyBytes+256<<10])})
+	req.Header.Set("Authorization", bearerMarker)
+	rec := httptest.NewRecorder()
+	r.p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || len(r.up.all()) != 0 {
+		t.Fatalf("status %d, wardryx received %d request(s)", rec.Code, len(r.up.all()))
+	}
+}
+
+// Arguments far larger than wardryx's whole body cap cost the proxy a bounded
+// amount of memory: it keeps the rest of the body and the arguments only up to
+// the cap, not the body.
+func TestAHugeArgumentObjectIsHandledInBoundedMemory(t *testing.T) {
+	b := destructive()
+	r := newRig(t, rigOpts{back: b})
+	body := decideBody(toolCall(argsOfSize(12 << 20)))
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	req := httptest.NewRequest("POST", "/v1/decide", bytes.NewReader(body))
+	req.Header.Set("Authorization", bearerMarker)
+	rec := httptest.NewRecorder()
+	r.p.ServeHTTP(rec, req)
+	runtime.ReadMemStats(&after)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status %d", rec.Code)
+	}
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 8<<20 {
+		t.Fatalf("a 12 MiB body cost %d MiB of allocations; the bound is about the 1 MiB kept", alloc>>20)
+	}
+	want := decideBody(`,"tool_call":{"name":"s3.delete_object","arguments_truncated":true,"target":"s3://prod-backups"}`)
+	if got := r.up.last(t).Body; !jsonEqual(t, got, want) {
+		t.Fatalf("got %.300s", got)
+	}
+	if st := r.p.Stats(); st.NoSignal[wardryxproxy.ReasonArgumentsOverCap] != 1 || len(b.Asked) != 0 {
+		t.Fatalf("stats %+v", st)
+	}
+}
+
+// A large body whose arguments are large only by their whitespace, or whose
+// arguments key is escaped, follows the same rule as a small one.
+func TestALargeBodyFollowsTheSameRuleAsASmallOne(t *testing.T) {
+	pad := strings.Repeat(" ", wardryxproxy.MaxBufferedBodyBytes)
+	t.Run("whitespace only", func(t *testing.T) {
+		b := destructive()
+		r := newRig(t, rigOpts{back: b})
+		r.do(t, "POST", "/v1/decide", decideHdr, decideBody(toolCall(`{"k":`+pad+`"v"}`)))
+		var out struct {
+			ToolCall map[string]json.RawMessage `json:"tool_call"`
+			Signals  []json.RawMessage          `json:"signals"`
+		}
+		if err := json.Unmarshal(r.up.last(t).Body, &out); err != nil {
+			t.Fatal(err)
+		}
+		if string(out.ToolCall["arguments"]) != `{"k":"v"}` || len(out.Signals) != 1 || len(b.Asked) != 1 {
+			t.Fatalf("arguments %s, signals %d, asked %d", out.ToolCall["arguments"], len(out.Signals), len(b.Asked))
+		}
+	})
+	t.Run("escaped key", func(t *testing.T) {
+		b := destructive()
+		r := newRig(t, rigOpts{back: b})
+		r.do(t, "POST", "/v1/decide", decideHdr,
+			decideBody(`,"tool_call":{"name":"s3.delete_object","\u0061rguments":`+argsOfSize(2<<20)+`,"target":"s3://prod-backups"}`))
+		want := decideBody(`,"tool_call":{"name":"s3.delete_object","arguments_truncated":true,"target":"s3://prod-backups"}`)
+		if got := r.up.last(t).Body; !jsonEqual(t, got, want) || len(b.Asked) != 0 {
+			t.Fatalf("got %.300s, asked %d", got, len(b.Asked))
+		}
+	})
+	t.Run("marked truncated", func(t *testing.T) {
+		b := destructive()
+		r := newRig(t, rigOpts{back: b})
+		r.do(t, "POST", "/v1/decide", decideHdr,
+			decideBody(`,"tool_call":{"name":"s3.delete_object","arguments":`+argsOfSize(2<<20)+`,"arguments_truncated":true}`))
+		want := decideBody(`,"tool_call":{"name":"s3.delete_object","arguments_truncated":true}`)
+		if got := r.up.last(t).Body; !jsonEqual(t, got, want) || r.p.Stats().NoSignal[wardryxproxy.ReasonArgumentsTruncated] != 1 {
+			t.Fatalf("got %.300s, stats %+v", got, r.p.Stats())
+		}
+	})
 }
 
 // 200 seeded mutations of a valid body: whatever reaches wardryx is the
@@ -959,5 +1114,469 @@ func TestAnUnreadableBodyIsRefusedBeforeAnythingReachesWardryx(t *testing.T) {
 	}
 	if n := len(r.up.all()); n != 0 {
 		t.Fatalf("wardryx received %d request(s) for a body the proxy could not read", n)
+	}
+}
+
+// --- the share of decisions that reached wardryx with no signal ---
+
+// Every decide request carrying a tool call is a decision the proxy could have
+// signed. The summary says what share of them went on without a signal, and
+// what share of those were asks that ran out of time, so an operator can see a
+// timeout too tight for the backend's distance before wardryx's holds pile up.
+func TestTheSummaryCountsTheShareOfDecisionsThatGotNoSignal(t *testing.T) {
+	b := destructive()
+	r := newRig(t, rigOpts{back: b, askTimeout: 30 * time.Millisecond})
+	body := decideBody(toolCall(`{}`))
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	b.Mode = backendtest.ModeHang
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	b.Mode = backendtest.ModeFail
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	r.do(t, "POST", "/v1/decide", decideHdr, truncatedBody())
+	r.do(t, "POST", "/v1/decide", decideHdr, decideBody(`,"tool_call":{"name":"t","target":7}`)) // no signal can be added
+	r.do(t, "GET", "/v1/status", decideHdr, nil)                                                 // not a decision
+	r.do(t, "POST", "/v1/decide", decideHdr, decideBody(""))                                     // no tool call: not one either
+	got := r.p.Stats().Summary()
+	want := wardryxproxy.Summary{
+		Decisions: 6, Signalled: 2, NoSignal: 4, Timeout: 1, Unanswered: 2,
+		NoSignalShare: 4.0 / 6, TimeoutShare: 1.0 / 6, UnansweredShare: 2.0 / 6,
+	}
+	if got != want {
+		t.Fatalf("summary\n got %+v\nwant %+v\nstats %+v", got, want, r.p.Stats())
+	}
+}
+
+// A wardryx that cannot be reached is the caller's fail mode, not a decision
+// that went without a signal: the summary leaves it out.
+func TestAnUnreachableUpstreamIsNotCountedAsADecisionWithoutASignal(t *testing.T) {
+	r := newRig(t, rigOpts{transport: failingTransport{err: timeoutErr{}}})
+	r.do(t, "POST", "/v1/decide", decideHdr, decideBody(toolCall(`{}`)))
+	got := r.p.Stats().Summary()
+	if got.Decisions != 1 || got.Signalled != 1 || got.NoSignal != 0 || got.Timeout != 0 || got.NoSignalShare != 0 {
+		t.Fatalf("summary %+v, stats %+v", got, r.p.Stats())
+	}
+}
+
+// summaryLines returns the summary lines in a JSON log.
+func summaryLines(logs string) []map[string]any {
+	var out []map[string]any
+	for _, l := range strings.Split(logs, "\n") {
+		var m map[string]any
+		if json.Unmarshal([]byte(l), &m) == nil && m["msg"] == wardryxproxy.SummaryMessage {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// The summary is written at most once per interval while decisions arrive, as
+// a warning naming the timeout setting when an ask in that interval ran out of
+// time, and once more whenever it is asked for (at shutdown).
+func TestTheSummaryIsLoggedOncePerIntervalAndWarnsWhenAsksTimedOut(t *testing.T) {
+	clock := newFakeClock()
+	b := destructive()
+	r := newRig(t, rigOpts{back: b, askTimeout: 30 * time.Millisecond, clock: clock})
+	body := decideBody(toolCall(`{"key":"` + argMarker + `"}`))
+
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	if n := len(summaryLines(r.logs.String())); n != 0 {
+		t.Fatalf("a summary was written before the first interval passed (%d line(s))", n)
+	}
+	clock.Advance(wardryxproxy.SummaryLogInterval)
+	b.Mode = backendtest.ModeHang
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	lines := summaryLines(r.logs.String())
+	if len(lines) != 1 {
+		t.Fatalf("after one interval: %d summary line(s), want 1\n%s", len(lines), r.logs.String())
+	}
+	l := lines[0]
+	if l["level"] != "WARN" || l["decisions"] != float64(2) || l["timeout_share"] != 0.5 || l["no_signal_share"] != 0.5 ||
+		!strings.Contains(fmt.Sprint(l["hint"]), "TYPRYX_PROXY_ASK_TIMEOUT_MS") || l["ask_timeout"] != "30ms" {
+		t.Fatalf("the summary line after a timeout: %v", l)
+	}
+
+	b.Mode = backendtest.ModeOK
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	if n := len(summaryLines(r.logs.String())); n != 1 {
+		t.Fatalf("a second line inside the interval (%d line(s))", n)
+	}
+	clock.Advance(wardryxproxy.SummaryLogInterval)
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	lines = summaryLines(r.logs.String())
+	if len(lines) != 2 || lines[1]["level"] != "INFO" || lines[1]["decisions"] != float64(4) {
+		t.Fatalf("an interval with no timeout should log at INFO: %v", lines)
+	}
+	r.p.LogSummary()
+	if n := len(summaryLines(r.logs.String())); n != 3 {
+		t.Fatalf("LogSummary wrote no line (%d line(s))", n)
+	}
+	if strings.Contains(r.logs.String(), argMarker) {
+		t.Fatalf("an argument reached the log:\n%s", r.logs.String())
+	}
+}
+
+// A proxy that saw no decision has nothing to summarise.
+func TestNoDecisionsMeansNoSummaryLine(t *testing.T) {
+	r := newRig(t, rigOpts{})
+	r.do(t, "GET", "/v1/status", decideHdr, nil)
+	r.p.LogSummary()
+	if n := len(summaryLines(r.logs.String())); n != 0 {
+		t.Fatalf("%d summary line(s) with no decision", n)
+	}
+}
+
+// --- arguments over wardryx's cap: one rule on both paths ---
+
+// jsonEqual reports whether a and b hold the same JSON value, key order aside.
+func jsonEqual(t *testing.T, a, b []byte) bool {
+	t.Helper()
+	var x, y any
+	if err := json.Unmarshal(a, &x); err != nil {
+		t.Fatalf("not JSON: %v: %s", err, a)
+	}
+	if err := json.Unmarshal(b, &y); err != nil {
+		t.Fatalf("not JSON: %v: %s", err, b)
+	}
+	return reflect.DeepEqual(x, y)
+}
+
+// argsOfSize is a compact JSON object of exactly n bytes.
+func argsOfSize(n int) string {
+	return `{"k":"` + strings.Repeat("a", n-len(`{"k":""}`)) + `"}`
+}
+
+// Wardryx refuses a tool call whose arguments are over 12 KiB, and the tokenfuse
+// broker never sends one: it sends the call with no arguments and
+// arguments_truncated. A caller that reaches the proxy directly with the
+// arguments whole gets the same: wardryx receives exactly what the broker would
+// have sent, typryx is not asked, and the arguments are written nowhere.
+func TestArgumentsOverTheCapReachWardryxAsTheBrokerSendsThem(t *testing.T) {
+	b := destructive()
+	r := newRig(t, rigOpts{back: b})
+	big := `{"key":"` + argMarker + strings.Repeat("a", wardryxproxy.MaxToolArgumentsBytes) + `"}`
+	rest := `,"on_behalf_of":["user://acme.example/u1"]`
+	direct := decideBody(toolCall(big) + rest)
+	broker := decideBody(`,"tool_call":{"name":"s3.delete_object","arguments_truncated":true,"target":"s3://prod-backups"}` + rest)
+
+	r.do(t, "POST", "/v1/decide", decideHdr, direct)
+	gotDirect := r.up.last(t).Body
+	r.do(t, "POST", "/v1/decide", decideHdr, broker)
+	gotBroker := r.up.last(t).Body
+
+	if !bytes.Equal(gotBroker, broker) {
+		t.Fatalf("the broker's call was changed on the way: %s", gotBroker)
+	}
+	if !jsonEqual(t, gotDirect, broker) {
+		t.Fatalf("the direct call did not reach wardryx as the broker sends it:\n got %.300s\nwant %s", gotDirect, broker)
+	}
+	if len(b.Asked) != 0 {
+		t.Fatalf("typryx was asked %d time(s) about calls whose arguments wardryx is not shown", len(b.Asked))
+	}
+	st := r.p.Stats()
+	if st.NoSignal[wardryxproxy.ReasonArgumentsOverCap] != 1 || st.NoSignal[wardryxproxy.ReasonArgumentsTruncated] != 1 {
+		t.Fatalf("each path should be counted under its own skip reason: %+v", st)
+	}
+	if s := st.Summary(); s.Decisions != 2 || s.NoSignal != 2 {
+		t.Fatalf("both calls are decisions without a signal: %+v", s)
+	}
+	if strings.Contains(r.logs.String(), argMarker) || strings.Contains(string(gotDirect), argMarker) {
+		t.Fatal("an argument of a call over the cap was logged or forwarded")
+	}
+	if !strings.Contains(r.logs.String(), `"reason":"`+wardryxproxy.ReasonArgumentsOverCap+`"`) {
+		t.Fatalf("the skip was not logged:\n%s", r.logs.String())
+	}
+}
+
+// The cap is the broker's: compact JSON of at most 12 KiB is sent and asked
+// about, one byte more is not.
+func TestArgumentsAtTheCapAreAskedAboutAndOneByteOverAreNot(t *testing.T) {
+	b := destructive()
+	r := newRig(t, rigOpts{back: b})
+	at := decideBody(toolCall(argsOfSize(wardryxproxy.MaxToolArgumentsBytes)))
+	r.do(t, "POST", "/v1/decide", decideHdr, at)
+	var out struct {
+		ToolCall struct {
+			Arguments json.RawMessage `json:"arguments"`
+			Truncated *bool           `json:"arguments_truncated"`
+		} `json:"tool_call"`
+		Signals []json.RawMessage `json:"signals"`
+	}
+	if err := json.Unmarshal(r.up.last(t).Body, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Asked) != 1 || len(out.Signals) != 1 || out.ToolCall.Truncated != nil ||
+		string(out.ToolCall.Arguments) != argsOfSize(wardryxproxy.MaxToolArgumentsBytes) {
+		t.Fatalf("arguments at the cap: asked %d, signals %d, truncated %v, %d argument bytes",
+			len(b.Asked), len(out.Signals), out.ToolCall.Truncated, len(out.ToolCall.Arguments))
+	}
+
+	// Exactly at the cap once compact, over it as sent: still within the rule.
+	exact := argsOfSize(wardryxproxy.MaxToolArgumentsBytes)
+	r.do(t, "POST", "/v1/decide", decideHdr, decideBody(toolCall("{ "+exact[1:])))
+	out.ToolCall.Arguments, out.ToolCall.Truncated, out.Signals = nil, nil, nil
+	if err := json.Unmarshal(r.up.last(t).Body, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Asked) != 2 || out.ToolCall.Truncated != nil || string(out.ToolCall.Arguments) != exact || len(out.Signals) != 1 {
+		t.Fatalf("arguments at the cap once compact: asked %d, truncated %v, %d argument bytes, signals %d",
+			len(b.Asked), out.ToolCall.Truncated, len(out.ToolCall.Arguments), len(out.Signals))
+	}
+
+	over := decideBody(toolCall(argsOfSize(wardryxproxy.MaxToolArgumentsBytes + 1)))
+	r.do(t, "POST", "/v1/decide", decideHdr, over)
+	out.ToolCall.Arguments, out.ToolCall.Truncated, out.Signals = nil, nil, nil
+	if err := json.Unmarshal(r.up.last(t).Body, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Asked) != 2 || out.ToolCall.Arguments != nil || out.ToolCall.Truncated == nil || !*out.ToolCall.Truncated || len(out.Signals) != 0 {
+		t.Fatalf("arguments one byte over the cap: asked %d, %d argument bytes, truncated %v, signals %d",
+			len(b.Asked), len(out.ToolCall.Arguments), out.ToolCall.Truncated, len(out.Signals))
+	}
+}
+
+// The broker measures the arguments as compact JSON and sends them compact, so
+// arguments over the cap only because of their whitespace are sent compact and
+// asked about, here as there. When no signal comes back, wardryx still gets the
+// compact arguments it accepts, not the spaced ones it would refuse.
+func TestArgumentsAreMeasuredAndSentCompactAsTheBrokerSendsThem(t *testing.T) {
+	compact := argsOfSize(wardryxproxy.MaxToolArgumentsBytes - 10)
+	spaced := "{\n" + strings.Repeat(" ", 100) + compact[1:len(compact)-1] + "\n}"
+	if len(spaced) <= wardryxproxy.MaxToolArgumentsBytes {
+		t.Fatalf("the fixture is not over the cap: %d bytes", len(spaced))
+	}
+	for _, mode := range []backendtest.Mode{backendtest.ModeOK, backendtest.ModeFail} {
+		b := destructive()
+		b.Mode = mode
+		r := newRig(t, rigOpts{back: b})
+		r.do(t, "POST", "/v1/decide", decideHdr, decideBody(toolCall(spaced)))
+		var out struct {
+			ToolCall map[string]json.RawMessage `json:"tool_call"`
+			Signals  []json.RawMessage          `json:"signals"`
+		}
+		if err := json.Unmarshal(r.up.last(t).Body, &out); err != nil {
+			t.Fatal(err)
+		}
+		if string(out.ToolCall["arguments"]) != compact || out.ToolCall["arguments_truncated"] != nil || len(b.Asked) != 1 {
+			t.Fatalf("mode %d: arguments %d bytes, truncated %s, asked %d", mode, len(out.ToolCall["arguments"]), out.ToolCall["arguments_truncated"], len(b.Asked))
+		}
+		if wantSignals := map[backendtest.Mode]int{backendtest.ModeOK: 1, backendtest.ModeFail: 0}[mode]; len(out.Signals) != wantSignals {
+			t.Fatalf("mode %d: %d signal(s), want %d", mode, len(out.Signals), wantSignals)
+		}
+	}
+}
+
+// The rule holds whatever else the request carries: a call over the cap that
+// could not have been signed anyway (signals already at wardryx's cap) still
+// reaches wardryx as the broker sends it, with its signals as they were.
+func TestArgumentsOverTheCapAreDroppedEvenWhenNoSignalCouldBeAdded(t *testing.T) {
+	b := destructive()
+	r := newRig(t, rigOpts{back: b})
+	sigs := make([]string, wardryxproxy.MaxSignals)
+	for i := range sigs {
+		sigs[i] = `{"name":"n","value":"v","probability":0.1,"source":"s"}`
+	}
+	list := `,"signals":[` + strings.Join(sigs, ",") + `]`
+	r.do(t, "POST", "/v1/decide", decideHdr, decideBody(toolCall(argsOfSize(wardryxproxy.MaxToolArgumentsBytes+1))+list))
+	want := decideBody(`,"tool_call":{"name":"s3.delete_object","arguments_truncated":true,"target":"s3://prod-backups"}` + list)
+	if !jsonEqual(t, r.up.last(t).Body, want) {
+		t.Fatalf("got %.300s", r.up.last(t).Body)
+	}
+	if len(b.Asked) != 0 {
+		t.Fatal("typryx was asked")
+	}
+}
+
+// A decide body between wardryx's own 1 MiB body cap and the proxy's read bound
+// is read, so arguments too large for wardryx's body cap are dropped by the same
+// rule instead of reaching wardryx as a 413.
+func TestArgumentsTooLargeForWardryxsBodyCapAreDroppedByTheSameRule(t *testing.T) {
+	b := destructive()
+	r := newRig(t, rigOpts{back: b})
+	r.do(t, "POST", "/v1/decide", decideHdr, decideBody(toolCall(argsOfSize(2<<20))))
+	want := decideBody(`,"tool_call":{"name":"s3.delete_object","arguments_truncated":true,"target":"s3://prod-backups"}`)
+	if got := r.up.last(t).Body; len(got) > 1<<10 || !jsonEqual(t, got, want) {
+		t.Fatalf("a 2 MiB argument object reached wardryx as %d bytes", len(got))
+	}
+}
+
+// Signing re-encodes the body. It must not grow the arguments the caller sent:
+// HTML escaping would turn each <, > and & into six bytes and push arguments
+// that fit wardryx's cap over it, so a signed call would be refused.
+func TestSigningNeverGrowsArgumentsThatFitTheCap(t *testing.T) {
+	b := destructive()
+	r := newRig(t, rigOpts{back: b})
+	n := wardryxproxy.MaxToolArgumentsBytes - len(`{"k":""}`)
+	args := `{"k":"` + strings.Repeat("<&>", n/3) + strings.Repeat("a", n%3) + `"}`
+	r.do(t, "POST", "/v1/decide", decideHdr, decideBody(toolCall(args)))
+	var out struct {
+		ToolCall map[string]json.RawMessage `json:"tool_call"`
+		Signals  []json.RawMessage          `json:"signals"`
+	}
+	if err := json.Unmarshal(r.up.last(t).Body, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Signals) != 1 || string(out.ToolCall["arguments"]) != args {
+		t.Fatalf("signals %d; arguments went from %d to %d bytes", len(out.Signals), len(args), len(out.ToolCall["arguments"]))
+	}
+}
+
+// Wardryx matches a field name in any case, so a call that spells its
+// arguments ARGUMENTS is over the cap all the same, and none of its spellings
+// reaches wardryx.
+func TestArgumentsOverTheCapAreDroppedHoweverTheKeyIsSpelled(t *testing.T) {
+	b := destructive()
+	r := newRig(t, rigOpts{back: b})
+	r.do(t, "POST", "/v1/decide", decideHdr,
+		decideBody(`,"tool_call":{"name":"s3.delete_object","ARGUMENTS":`+argsOfSize(wardryxproxy.MaxToolArgumentsBytes+1)+`,"Arguments_Truncated":false,"target":"s3://prod-backups"}`))
+	want := decideBody(`,"tool_call":{"name":"s3.delete_object","arguments_truncated":true,"target":"s3://prod-backups"}`)
+	if got := r.up.last(t).Body; !jsonEqual(t, got, want) {
+		t.Fatalf("got %.300s", got)
+	}
+	if len(b.Asked) != 0 {
+		t.Fatal("typryx was asked")
+	}
+}
+
+// enteredBackend tells the test when an ask has reached it, then waits out
+// the ask's deadline.
+type enteredBackend struct{ entered chan struct{} }
+
+func (e enteredBackend) Name() string { return "entered" }
+func (e enteredBackend) Ask(ctx context.Context, _ backend.Question, _ template.Egress) (backend.Answer, backend.Usage, error) {
+	e.entered <- struct{}{}
+	<-ctx.Done()
+	return backend.Answer{}, backend.Usage{}, ctx.Err()
+}
+
+// A decision is counted once its outcome is known, with that outcome: a
+// snapshot taken while its ask is in flight does not count it as one that went
+// without a signal.
+func TestADecisionIsNotCountedWhileItsAskIsInFlight(t *testing.T) {
+	r := newRig(t, rigOpts{askTimeout: 200 * time.Millisecond})
+	e := enteredBackend{entered: make(chan struct{}, 1)}
+	r.p.Service.Backend = e
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.do(t, "POST", "/v1/decide", decideHdr, decideBody(toolCall(`{}`)))
+	}()
+	<-e.entered
+	if s := r.p.Stats().Summary(); s.Decisions != 0 || s.NoSignal != 0 {
+		t.Errorf("an ask in flight was counted: %+v", s)
+	}
+	<-done
+	if s := r.p.Stats().Summary(); s.Decisions != 1 || s.Timeout != 1 || s.NoSignal != 1 {
+		t.Fatalf("after the ask: %+v", s)
+	}
+}
+
+// The warning goes by the share of the interval's decisions that timed out,
+// not by one timeout: one in a hundred and one is a line at INFO, and after
+// that a burst shows in the interval's share even though the share since the
+// start barely moves.
+func TestTheSummaryWarnsByTheIntervalsTimeoutShare(t *testing.T) {
+	clock := newFakeClock()
+	b := destructive()
+	r := newRig(t, rigOpts{back: b, askTimeout: 30 * time.Millisecond, clock: clock})
+	body := decideBody(toolCall(`{}`))
+	for i := 0; i < 99; i++ {
+		r.do(t, "POST", "/v1/decide", decideHdr, body)
+	}
+	b.Mode = backendtest.ModeHang
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	b.Mode = backendtest.ModeOK
+	clock.Advance(wardryxproxy.SummaryLogInterval)
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	lines := summaryLines(r.logs.String())
+	if len(lines) != 1 || lines[0]["level"] != "INFO" || lines[0]["window_decisions"] != float64(101) {
+		t.Fatalf("one timeout in 101 decisions should be a line at INFO: %v", lines)
+	}
+	// The next interval: 3 decisions, 2 of them timed out.
+	b.Mode = backendtest.ModeHang
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	b.Mode = backendtest.ModeOK
+	clock.Advance(wardryxproxy.SummaryLogInterval)
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	lines = summaryLines(r.logs.String())
+	if len(lines) != 2 {
+		t.Fatalf("%d summary lines, want 2", len(lines))
+	}
+	l := lines[1]
+	if l["level"] != "WARN" || l["window_decisions"] != float64(3) || l["window_timeout_share"] != 0.6667 || l["timeout_share"] != 0.0288 {
+		t.Fatalf("the burst should warn on the interval's share: %v", l)
+	}
+}
+
+// --- metrics an operator can alert on ---
+
+func metricsOf(t *testing.T, p *wardryxproxy.Proxy) string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	p.MetricsHandler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	if rec.Code != 200 || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/plain; version=0.0.4") {
+		t.Fatalf("status %d, content type %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	return rec.Body.String()
+}
+
+// The decisions are served as counters by outcome, timeouts and unanswered
+// asks included, so an operator can alert on a rate over a window rather than
+// read a log line.
+func TestTheMetricsCountDecisionsByOutcome(t *testing.T) {
+	b := destructive()
+	r := newRig(t, rigOpts{back: b, askTimeout: 30 * time.Millisecond})
+	body := decideBody(toolCall(`{"key":"` + argMarker + `"}`))
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	b.Mode = backendtest.ModeHang
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	b.Mode = backendtest.ModeFail
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	r.do(t, "POST", "/v1/decide", decideHdr, truncatedBody())
+	got := metricsOf(t, r.p)
+	for _, want := range []string{
+		"# TYPE typryx_proxy_decisions_total counter\ntypryx_proxy_decisions_total 4\n",
+		"typryx_proxy_signalled_total 1\n",
+		`typryx_proxy_no_signal_total{reason="unanswered:timeout"} 1` + "\n",
+		`typryx_proxy_no_signal_total{reason="unanswered:backend_error"} 1` + "\n",
+		`typryx_proxy_no_signal_total{reason="skipped:arguments_truncated"} 1` + "\n",
+		"typryx_proxy_asks_total 3\n",
+		"typryx_proxy_ask_timeout_seconds 0.03\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, argMarker) || strings.Contains(got, bearerMarker) {
+		t.Fatal("the metrics carry something a request carried")
+	}
+}
+
+// A wardryx that cannot be reached has a counter of its own, never a reason of
+// a decision without a signal.
+func TestTheMetricsKeepUpstreamFailuresApart(t *testing.T) {
+	r := newRig(t, rigOpts{transport: failingTransport{err: timeoutErr{}}})
+	r.do(t, "POST", "/v1/decide", decideHdr, decideBody(toolCall(`{}`)))
+	got := metricsOf(t, r.p)
+	if !strings.Contains(got, `typryx_proxy_upstream_failures_total{reason="upstream_timeout"} 1`) ||
+		strings.Contains(got, `typryx_proxy_no_signal_total{reason="upstream_timeout"}`) {
+		t.Fatalf("%s", got)
+	}
+}
+
+// The metrics answer GET and HEAD on /metrics and nothing else.
+func TestTheMetricsAnswerOnlyGETOnTheirPath(t *testing.T) {
+	r := newRig(t, rigOpts{})
+	h := r.p.MetricsHandler()
+	for _, c := range []struct {
+		method, path string
+		want         int
+	}{{"GET", "/metrics", 200}, {"HEAD", "/metrics", 200}, {"POST", "/metrics", 405}, {"GET", "/v1/decide", 404}} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(c.method, c.path, nil))
+		if rec.Code != c.want {
+			t.Errorf("%s %s: %d, want %d", c.method, c.path, rec.Code, c.want)
+		}
 	}
 }

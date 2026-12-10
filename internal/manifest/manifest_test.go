@@ -854,6 +854,62 @@ func TestTheProxyRunsAsARealProcessAndSignsADecide(t *testing.T) {
 	}
 }
 
+// TestTheProxyServesItsMetricsOnTheirOwnAddress: the built binary, with
+// TYPRYX_PROXY_METRICS_ADDR set, serves the decision counters on that address,
+// counts a signed decide there, and shows nothing a request carried.
+func TestTheProxyServesItsMetricsOnTheirOwnAddress(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a process")
+	}
+	_, r := load(t)
+	bin := build(t, r, "./cmd/typryx")
+	us := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.Copy(io.Discard, req.Body)
+		_, _ = io.WriteString(w, `{"decision":"allow"}`)
+	}))
+	defer us.Close()
+	metrics := "127.0.0.1:" + freePort(t)
+	addr, _, _ := runProxy(t, bin, []string{
+		"TYPRYX_BACKEND=stub",
+		"TYPRYX_TEMPLATES=" + filepath.Join(r, "examples", "templates"),
+		"TYPRYX_PROXY_UPSTREAM=" + us.URL,
+		"TYPRYX_KEYS=k-proxy=agent://demo.example/proxy",
+		"TYPRYX_PROXY_METRICS_ADDR=" + metrics,
+	})
+	req, _ := http.NewRequest("POST", "http://"+addr+"/v1/decide",
+		strings.NewReader(`{"agent_id":"agent://a/b","run_id":"r","tool_call":{"name":"s3.delete_object","arguments":{"key":"LIVE-ARG-MARKER"},"target":"s3://b"}}`))
+	req.Header.Set("Authorization", "Bearer LIVE-WARDRYX-KEY")
+	req.Header.Set("X-Typryx-Key", "k-proxy")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	var body string
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := http.Get("http://" + metrics + "/metrics")
+		if err == nil {
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			body = string(b)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the metrics address never answered: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	for _, want := range []string{"typryx_proxy_decisions_total 1\n", "typryx_proxy_signalled_total 1\n", "typryx_proxy_asks_total 1\n"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %q in\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "LIVE-") || strings.Contains(body, "k-proxy") {
+		t.Fatalf("the metrics carry something a request carried:\n%s", body)
+	}
+}
+
 // TestTheProxyRefusesToStartWithoutAnUpstreamOrOnAWideOpenBind: the two
 // refusals a real process must show, exit 2 naming the variable and exit 1
 // for the open bind, the same codes the service uses.

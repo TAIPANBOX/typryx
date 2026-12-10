@@ -51,6 +51,7 @@ go build ./...
 ./scripts/no-secrets.sh
 ./scripts/templates-load.sh
 ./scripts/request-shape.sh
+./scripts/caps-match.sh        # reads wardryx and tokenfuse main over HTTPS
 ./scripts/gates-have-teeth.sh   # needs a clean tree, run it after committing
 gosec -quiet ./...              # v2.29.0, as CI; silent when clean
 govulncheck ./...               # v1.7.0, as CI
@@ -112,6 +113,13 @@ in the plan.
    `TestAMissingNoulIsUnansweredNotACertainNo` (red first: `{false:1
    true:0}` served; mutant restoring the zero caught), all in
    `internal/backend`)*
+   `timeout` is a deadline that passed, the service's own or one the caller
+   set on its own context (the wardryx-proxy bounds each ask that way);
+   `canceled` is only a caller that went away. Until 2026-12-10 a caller's
+   deadline was recorded as `canceled`, so the proxy's timeouts in run J1
+   read as cancels. *(test: `TestACallersOwnDeadlineIsRecordedAsTimeoutNotCanceled`
+   (red first: `canceled`), `TestACallerThatGoesAwayIsRecordedAsCanceledNotTimeout`,
+   both in `internal/service`)*
    *(test: `TestAFailingBackendGivesUnansweredAndNeverAGuess`,
    `TestBadProbabilitiesAreUnansweredNotGuessed`, both in
    `internal/service`; `TestABackendsNamedReasonReachesTheCallerAndTheRecord`
@@ -640,8 +648,10 @@ in the plan.
     present. Every other outcome (an error, a timeout, `unanswered`, a
     refusal, a cap, a body that is not an object, a tool call of another shape,
     signals that are not an array, a request already at wardryx's cap of 16)
-    forwards the original bytes untouched; a body over 1 MiB is streamed
-    through unchanged, never refused here. If wardryx cannot be reached the
+    forwards the original bytes untouched, except for the rule of invariant 46
+    on arguments over wardryx's cap and the 413 it gives a decide body too
+    large to forward. Every route but `POST /v1/decide` is streamed through
+    unread whatever its size. If wardryx cannot be reached the
     answer is a 502 with a fixed body that names nothing, so the caller's own
     fail mode decides. *(test: `TestEveryOtherRouteIsForwardedByteForByte`,
     `TestADecideWithoutAToolCallIsForwardedUntouched`,
@@ -650,7 +660,7 @@ in the plan.
     `TestAnythingButACleanAnswerLeavesTheBodyUntouched`,
     `TestShapesThatAreNotATypicalToolCallAreForwardedUntouched`,
     `TestHostileBodiesAreForwardedNotCrashedOn`,
-    `TestABodyOverTheBoundIsStreamedThroughUnchanged`,
+    `TestABodyOverTheBoundIsRefusedEarlyAndNeverForwarded`,
     `TestMutatedBodiesNeverComeOutAsAnythingButTheOriginalOrOneMoreSignal` (200
     seeds), `TestWardryxBeingDownIsA502NotAnAnswer`,
     `TestARedirectIsPassedOnAndNothingElseIsDialled` in
@@ -658,16 +668,18 @@ in the plan.
 
 41. **A call whose arguments were truncated is never asked about, and the
     proxy keeps no credential and no argument.** A tool call marked
-    `arguments_truncated` (anything but absent, null or false) is forwarded
-    untouched with no ask: classifying a tool name alone is a guess dressed as
-    an answer. Each such skip is counted in `Stats` under
-    `skipped:arguments_truncated`, exactly. The log says it too: the first skip
+    `arguments_truncated` (anything but absent, null or false) is never asked
+    about: classifying a tool name alone is a guess dressed as an answer. It is
+    forwarded untouched, except that a call marked `true` which still carries
+    arguments (wardryx refuses that pair with a 400) has them taken out, so it
+    reaches wardryx as the broker sends a cut call. Each such skip is counted in `Stats` under
+    `skipped:arguments_truncated`, exactly (a call the proxy itself marked under
+    invariant 46 is counted apart, as `skipped:arguments_over_cap`). The log says it too: the first skip
     writes a line at once, and later skips write at most one line per
     `SkipLogInterval` (ten seconds), each reporting how many skips it held back
     since the line before. A line names that reason and no argument, so a skip
-    is never silent and a burst cannot flood the log. A body over the 1 MiB
-    bound is streamed through unread, so a truncated call inside one is not
-    counted.
+    is never silent and a burst cannot flood the log. A decide body refused
+    with a 413 (invariant 46) is not counted as a decision.
     The caller's `Authorization` header is forwarded and appears in
     no log line and no journal event; the journal records each ask as it
     records any answer, the answer id and a SHA-384 of the egressed state,
@@ -675,6 +687,7 @@ in the plan.
     credential only, invariant 3), never the arguments. *(test:
     `TestTruncatedArgumentsAreNeverAskedAbout`,
     `TestATruncatedCallIsCountedAsSkippedAndNeverLogsItsArguments`,
+    `TestATruncatedCallThatStillCarriesArgumentsGoesOnWithoutThem`,
     `TestRapidTruncatedSkipsLogOneLineWithTheCountSuppressed`,
     `TestASkipAfterTheIntervalLogsAgainWithTheSuppressedCount`,
     `TestAuthorizationIsForwardedAndNeverLoggedOrRecorded`,
@@ -684,9 +697,12 @@ in the plan.
 42. **The proxy is configured by name, bound like the service, and refuses
     what it cannot use.** `TYPRYX_PROXY_ADDR` (loopback by default),
     `TYPRYX_PROXY_UPSTREAM` (required, absolute http or https, no userinfo,
-    query or fragment), `TYPRYX_PROXY_ASK_TIMEOUT_MS` (default 150, 1 to 5000),
+    query or fragment), `TYPRYX_PROXY_ASK_TIMEOUT_MS` (default 500, 1 to 5000,
+    see invariant 45),
     `TYPRYX_PROXY_TEMPLATE` (default `action.risk_class`, a choice template
-    whose fields are only `tool`, `arguments` and `target`). A non-loopback
+    whose fields are only `tool`, `arguments` and `target`),
+    `TYPRYX_PROXY_METRICS_ADDR` (unset: no metrics listener; host:port, not the
+    proxy's own address, see invariant 45). A non-loopback
     bind with no `TYPRYX_KEYS` is refused (exit 1) unless
     `TYPRYX_ALLOW_OPEN_BIND=1`; with keys, `X-Typryx-Key` is required on every
     request (401 otherwise, nothing forwarded) and never forwarded. An unusable
@@ -747,6 +763,99 @@ in the plan.
     `internal/backend`; `TestTheOpenAIRequestSettingsReachTheWire`,
     `TestLoadConfigRefusesABadOpenAIRequestSetting` in `cmd/typryx`; mutants:
     the eight planted in the teeth cases, each caught)*
+
+45. **The proxy's ask timeout fits a backend far from it, and the share of
+    decisions that got no signal is a metric an operator can alert on.**
+    `TYPRYX_PROXY_ASK_TIMEOUT_MS` defaults to 500 ms. Two runs on 2026-12-10
+    from a node in AWS eu-central-1 measured the hosted Jev API: J1 timed 20
+    direct calls (p50 166 ms, slowest 236 ms), and with the old default of
+    150 ms 11 of 20 decisions reached wardryx with no signal; J3 timed 365 of
+    typryx's own asks (p50 145 ms, p95 197 ms, p99 255 ms, slowest 384 ms).
+    500 ms is above all 385 calls, 30% over the slowest and about twice the
+    p99, and bounded so a backend that is down costs a decision at most half a
+    second; the setting still overrides it. A decision is a decide request
+    with a tool call that has a name (asked, skipped, or not signable; a
+    wardryx that cannot be reached is left out), and it is counted once, when
+    its outcome is known, so an ask in flight is never counted as one without
+    a signal. With `TYPRYX_PROXY_METRICS_ADDR` set, the counters
+    (`typryx_proxy_decisions_total`, `typryx_proxy_signalled_total`,
+    `typryx_proxy_no_signal_total{reason}`, `typryx_proxy_asks_total`,
+    `typryx_proxy_upstream_failures_total{reason}`) and the timeout gauge are
+    served in the Prometheus text format at `/metrics` on that address only,
+    never on the proxy's own, where every path belongs to wardryx; they carry
+    counts and reasons, never anything a request carried. A summary line
+    (`SummaryMessage`) is logged at most once per `SummaryLogInterval` (one
+    minute) while decisions arrive and once more at shutdown, with shares since
+    the start and over the interval (`window_*`), as a warning naming
+    `TYPRYX_PROXY_ASK_TIMEOUT_MS` when `SummaryWarnTimeoutShare` (5%) or more of
+    the interval's decisions timed out. *(test:
+    `TestTheDefaultAskTimeoutFitsAJevCallFromAFarRegion`,
+    `TestTheProxyStartsOnLoopbackWithItsDefaults` (the shutdown hook),
+    `TestTheProxyMetricsAreOffUnlessAnAddressIsNamed`,
+    `TestAnUnusableMetricsAddressRefusesToStartNamingTheVariable` in
+    `cmd/typryx`; `TestTheSummaryCountsTheShareOfDecisionsThatGotNoSignal`,
+    `TestAnUnreachableUpstreamIsNotCountedAsADecisionWithoutASignal`,
+    `TestTheSummaryIsLoggedOncePerIntervalAndWarnsWhenAsksTimedOut`,
+    `TestTheSummaryWarnsByTheIntervalsTimeoutShare`,
+    `TestADecisionIsNotCountedWhileItsAskIsInFlight`,
+    `TestNoDecisionsMeansNoSummaryLine`, `TestTheMetricsCountDecisionsByOutcome`,
+    `TestTheMetricsKeepUpstreamFailuresApart`,
+    `TestTheMetricsAnswerOnlyGETOnTheirPath`, `TestLabelValuesAreEscaped` in
+    `internal/wardryxproxy`; `TestTheProxyServesItsMetricsOnTheirOwnAddress` in
+    `internal/manifest`, against the real binary; each run red first in CI
+    against stubs; mutants named in the PR, each caught)*
+
+46. **Arguments over wardryx's cap follow one rule on both paths.** Wardryx
+    refuses tool-call arguments over 12 KiB (`MaxToolArgumentsBytes`) with a
+    400, and the tokenfuse broker sends such a call with no `arguments` and
+    `arguments_truncated: true`, measuring compact JSON. The proxy applies the
+    broker's rule to a call that reaches it with its arguments whole: over 12
+    KiB as compact JSON, every key that names the arguments (in any case, as
+    wardryx matches keys) is dropped, the call is marked
+    `arguments_truncated`, typryx is not asked, and the skip is counted as
+    `skipped:arguments_over_cap` and logged rate limited, reason only. Over
+    the cap only by whitespace, the arguments are sent compact, signed or not.
+    The rule runs as soon as the body is found to carry a tool call with a
+    name, after the truncation marker of invariant 41 and before anything that
+    decides whether a signal can be added (the target, the signals, the ask),
+    so it holds for a call that could not be signed anyway. The proxy accepts
+    a decide body up to 16 MiB (the broker's default body bound, `MaxBodyBytes`)
+    so arguments too large for wardryx's own 1 MiB body cap follow it too,
+    without holding such a body in memory: up to `MaxBufferedBodyBytes` (1 MiB
+    and 64 KiB) it is read whole, and beyond that it is scanned as it arrives
+    (`scanDecide`), keeping at most that much of the rest plus the arguments
+    cap, and is sent on compact. The scanner checks the whole body against
+    the JSON grammar, the arguments it drops included, so a malformed body is
+    never repaired into one wardryx accepts, and a later `tool_call` replaces
+    an earlier one whatever its value, as in the small-body path. A decide body over 16 MiB, not a single JSON
+    object, or over `MaxBufferedBodyBytes` with no named tool call carrying
+    arguments, or still over it without its arguments and whitespace, is
+    refused with a 413 and never forwarded, as wardryx would refuse it. A body the proxy
+    re-encodes is written without HTML escaping, so arguments that fit the cap
+    stay their size. The four limits are copies of wardryx's and tokenfuse's
+    own and are checked against both repositories' sources in CI.
+    *(test: `TestArgumentsOverTheCapReachWardryxAsTheBrokerSendsThem`,
+    `TestArgumentsAtTheCapAreAskedAboutAndOneByteOverAreNot`,
+    `TestArgumentsAreMeasuredAndSentCompactAsTheBrokerSendsThem`,
+    `TestArgumentsOverTheCapAreDroppedEvenWhenNoSignalCouldBeAdded`,
+    `TestArgumentsTooLargeForWardryxsBodyCapAreDroppedByTheSameRule`,
+    `TestArgumentsOverTheCapAreDroppedHoweverTheKeyIsSpelled`,
+    `TestSigningNeverGrowsArgumentsThatFitTheCap`,
+    `TestABodyOverTheBoundIsRefusedEarlyAndNeverForwarded`,
+    `TestALargeBodyTheRuleDoesNotShortenIsRefusedAsWardryxWould`,
+    `TestAHugeArgumentObjectIsHandledInBoundedMemory`,
+    `TestALargeBodyFollowsTheSameRuleAsASmallOne`,
+    `TestTheScannerAgreesWithEncodingJSON` (300 seeds),
+    `TestTheScannerCopiesLongKeysWhole`,
+    `TestTheScannerRefusesWhatIsNotOneBoundedObject`,
+    `TestTheScannerKeepsNoMoreOfTheArgumentsThanTheCap`,
+    `TestTheScannerTakesTheLastToolCallWhateverItIs`,
+    `TestTheScannerStopsAtItsOutputLimitAtEveryByte`,
+    `TestTheScannerRefusesABodyCutOffAtAnyByte`,
+    `TestALargeBodyThatCannotBeReadIsA400`,
+    `TestTheScannerSurvivesHostileBytes` (200 seeds) in `internal/wardryxproxy`;
+    gate: `scripts/caps-match.sh`, teeth in `scripts/gates-have-teeth.sh`;
+    mutants named in the PR, each caught)*
 
 @decided 2026-09-30: a customer chooses one of three data modes for typed
 answers (a hosted Jev, their own model on their own hardware, or off). typryx

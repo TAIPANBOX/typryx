@@ -389,13 +389,16 @@ func (s *Service) ask(ctx context.Context, caller Caller, req AskRequest, tmpl t
 		reason := "backend_error"
 		var ue *backend.UnansweredError
 		switch {
-		case ctx.Err() != nil:
+		case errors.Is(ctx.Err(), context.Canceled):
 			// The CALLER's own context, not bctx (which wraps it and would
 			// report the same Canceled the instant the parent does): the
-			// other end hung up, which is a different fact from our own
-			// deadline firing and must not be logged as one.
+			// other end hung up, which is a different fact from a deadline
+			// firing and must not be logged as one.
 			reason = "canceled"
-		case bctx.Err() == context.DeadlineExceeded:
+		case ctx.Err() != nil || bctx.Err() == context.DeadlineExceeded:
+			// Our own deadline, or one the caller set on its own context
+			// (the wardryx-proxy bounds each ask this way): either way the
+			// backend did not answer in time.
 			reason = "timeout"
 		case errors.As(askErr, &ue):
 			// A backend's own, more specific reason (e.g. no_logprobs,

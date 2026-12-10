@@ -277,6 +277,65 @@ fault "request-shape: a test renamed away measures nothing" \
   internal/backend/openai_test.go 'func TestACurrentModelIsAskedTheWayItAccepts(' 'func TestNoLongerTheNameTheGateReads(' \
   fail ./scripts/request-shape.sh
 
+# --- caps-match.sh -----------------------------------------------------------
+# Run offline against a fixture of the four upstream lines, so these cases do
+# not depend on the network: the fixture as it is now must pass, each value
+# changed on either side must fail, and a missing file or a pattern that finds
+# nothing must say MEASURED NOTHING.
+caps_dir="$(mktemp -d)"
+caps_fixture() { # dir, wardryx args cap, tokenfuse args cap, signals, wardryx body, broker body
+  mkdir -p "$1"
+  printf 'const (\n\tMaxSignals = %s\n\tMaxToolArgumentsBytes = %s\n)\n' "$4" "$2" >"$1/signal.go"
+  printf 'const maxRequestBodyBytes = %s // 1 MiB\n' "$5" >"$1/api.go"
+  printf 'pub const TOOL_CALL_ARGUMENTS_CAP_BYTES: usize = %s;\n' "$3" >"$1/wardryx.rs"
+  printf 'let max_body = std::env::var("TOKENFUSE_MAX_BODY_BYTES")\n    .ok()\n    .unwrap_or(%s);\n' "$6" >"$1/mcpbroker.rs"
+}
+caps_fixture "$caps_dir/same" "12 << 10" "12 * 1024" 16 "1 << 20" "16 * 1024 * 1024"
+caps_fixture "$caps_dir/wardryx-args" "16 << 10" "12 * 1024" 16 "1 << 20" "16 * 1024 * 1024"
+caps_fixture "$caps_dir/tokenfuse-args" "12 << 10" "8 * 1024" 16 "1 << 20" "16 * 1024 * 1024"
+caps_fixture "$caps_dir/signals" "12 << 10" "12 * 1024" 32 "1 << 20" "16 * 1024 * 1024"
+caps_fixture "$caps_dir/wardryx-body" "12 << 10" "12 * 1024" 16 "2 << 20" "16 * 1024 * 1024"
+caps_fixture "$caps_dir/broker-body" "12 << 10" "12 * 1024" 16 "1 << 20" "32 * 1024 * 1024"
+caps_fixture "$caps_dir/renamed" "12 << 10" "12 * 1024" 16 "1 << 20" "16 * 1024 * 1024"
+sed -i.bak 's/MaxSignals/MaxSignalCount/' "$caps_dir/renamed/signal.go"
+mkdir -p "$caps_dir/empty"
+caps_case() { # name, expect (fail|pass|nothing), fixture dir
+  local out rc said=0 ok=0
+  cases=$((cases + 1))
+  if out="$(CAPS_SOURCE_DIR="$3" ./scripts/caps-match.sh 2>&1)"; then rc=0; else rc=$?; fi
+  if grep -q 'MEASURED NOTHING' <<<"$out"; then said=1; fi
+  case "$2" in
+  fail) if [ "$rc" -ne 0 ] && [ "$said" -eq 0 ]; then ok=1; fi ;;
+  pass) if [ "$rc" -eq 0 ]; then ok=1; fi ;;
+  nothing) if [ "$rc" -ne 0 ] && [ "$said" -eq 1 ]; then ok=1; fi ;;
+  esac
+  if [ "$ok" -ne 1 ]; then
+    echo "TOOTHLESS: caps-match: $1 -> exit $rc, wanted $2" >&2
+    echo "$out" >&2
+    exit 1
+  fi
+  printf "ok  %-56s (%s)\n" "caps-match: $1" "$2"
+}
+caps_case "the limits as they are" pass "$caps_dir/same"
+caps_case "wardryx raises its arguments cap" fail "$caps_dir/wardryx-args"
+caps_case "tokenfuse lowers its arguments cap" fail "$caps_dir/tokenfuse-args"
+caps_case "wardryx raises its signal cap" fail "$caps_dir/signals"
+caps_case "wardryx raises its body cap" fail "$caps_dir/wardryx-body"
+caps_case "the broker raises its body default" fail "$caps_dir/broker-body"
+caps_case "a constant renamed upstream" nothing "$caps_dir/renamed"
+caps_case "no upstream files at all" nothing "$caps_dir/empty"
+caps_proxy() { CAPS_SOURCE_DIR="$caps_dir/same" ./scripts/caps-match.sh; }
+fault "caps-match: the proxy's arguments cap changed" \
+  internal/wardryxproxy/proxy.go 'MaxToolArgumentsBytes = 12 << 10' 'MaxToolArgumentsBytes = 13 << 10' \
+  fail caps_proxy
+fault "caps-match: the proxy's body bound changed" \
+  internal/wardryxproxy/proxy.go 'MaxBodyBytes = 16 << 20' 'MaxBodyBytes = 8 << 20' \
+  fail caps_proxy
+fault "caps-match: the same value written another way must not fire" \
+  internal/wardryxproxy/proxy.go 'MaxToolArgumentsBytes = 12 << 10' 'MaxToolArgumentsBytes = 12288' \
+  pass caps_proxy
+rm -rf "$caps_dir"
+
 # --- ./scripts/coverage-floor.sh -------------------------------------------
 # The coverage floor reads a report the toolchain wrote, so its cases plant
 # reports in a scratch directory instead of mutating a tracked file: one per

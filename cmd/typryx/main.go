@@ -568,6 +568,12 @@ type runtime struct {
 	ledger  *ledger.Ledger
 	// training is nil unless TYPRYX_TRAINING_DIR named a directory.
 	training *traininglog.Log
+	// onShutdown, when set, runs once the server has stopped (the
+	// wardryx-proxy's last summary line).
+	onShutdown func()
+	// metrics, when set, is a second listener served beside server and
+	// stopped with it (the wardryx-proxy's counters).
+	metrics *http.Server
 }
 
 // buildRuntime turns a validated config into a runnable server: it opens the
@@ -742,12 +748,19 @@ func serveRuntime(rt *runtime, log *slog.Logger) error {
 		}()
 	}
 
-	errc := make(chan error, 1)
+	errc := make(chan error, 2)
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errc <- err
 		}
 	}()
+	if rt.metrics != nil {
+		go func() {
+			if err := rt.metrics.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errc <- fmt.Errorf("metrics listener: %w", err)
+			}
+		}()
+	}
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
@@ -763,7 +776,16 @@ func serveRuntime(rt *runtime, log *slog.Logger) error {
 	if skipped, failed := journal.Counts(); skipped > 0 || failed > 0 {
 		log.Warn("the record is incomplete", "skipped_no_agent_id", skipped, "write_failures", failed)
 	}
-	return srv.Shutdown(ctx)
+	err := srv.Shutdown(ctx)
+	if rt.metrics != nil {
+		if merr := rt.metrics.Shutdown(ctx); err == nil {
+			err = merr
+		}
+	}
+	if rt.onShutdown != nil {
+		rt.onShutdown()
+	}
+	return err
 }
 
 func templatesCheck(dir string, stdout, stderr io.Writer) int {

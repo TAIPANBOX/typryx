@@ -3,6 +3,7 @@ package main
 import (
 	"io"
 	"log/slog"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -34,11 +35,107 @@ func TestTheProxyStartsOnLoopbackWithItsDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a minimal configuration was refused: %v", err)
 	}
-	if pc.addr != "127.0.0.1:4330" || pc.askTimeout != 150*time.Millisecond || pc.template != "action.risk_class" || pc.upstream.Host != "wardryx:8090" {
+	if pc.addr != "127.0.0.1:4330" || pc.askTimeout != 500*time.Millisecond || pc.template != "action.risk_class" || pc.upstream.Host != "wardryx:8090" {
 		t.Fatalf("defaults: addr %q, timeout %s, template %q, upstream %s", pc.addr, pc.askTimeout, pc.template, pc.upstream)
 	}
-	if _, err := buildProxyRuntime(pc, slog.New(slog.NewTextHandler(io.Discard, nil))); err != nil {
+	rt, err := buildProxyRuntime(pc, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
 		t.Fatalf("buildProxyRuntime: %v", err)
+	}
+	// The proxy's summary of decisions without a signal is written once more
+	// when the process stops, so the last minutes are not lost.
+	if rt.onShutdown == nil {
+		t.Fatal("the proxy runtime writes no summary at shutdown")
+	}
+}
+
+// The default ask timeout has to fit a Jev call made from a cloud region far
+// from the API. Two runs from AWS eu-central-1 on 2026-12-10: J1 timed 20
+// direct calls (slowest 236 ms), and with the old default of 150 ms 11 of 20
+// decisions reached wardryx with no signal; J3 timed 365 of typryx's own asks
+// at p99 255 ms and slowest 384 ms. The default sits above every call
+// measured with a quarter to spare and at least 1.9 times the p99, and stays
+// under a second; the setting still overrides it.
+func TestTheDefaultAskTimeoutFitsAJevCallFromAFarRegion(t *testing.T) {
+	const (
+		slowestMeasured = 384 * time.Millisecond // J3, the slowest of 385 calls
+		p99Measured     = 255 * time.Millisecond // J3
+	)
+	proxyEnv(t, nil)
+	pc, err := loadProxyConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pc.askTimeout < slowestMeasured*5/4 {
+		t.Fatalf("the default ask timeout %s leaves less than a quarter over the slowest Jev call measured from eu-central-1 (%s)", pc.askTimeout, slowestMeasured)
+	}
+	if pc.askTimeout < p99Measured*19/10 {
+		t.Fatalf("the default ask timeout %s is under 1.9 times the p99 measured (%s)", pc.askTimeout, p99Measured)
+	}
+	if pc.askTimeout > time.Second {
+		t.Fatalf("the default ask timeout %s would add more than a second to a decision when the backend is down", pc.askTimeout)
+	}
+	proxyEnv(t, map[string]string{"TYPRYX_PROXY_ASK_TIMEOUT_MS": "150"})
+	pc, err = loadProxyConfig()
+	if err != nil || pc.askTimeout != 150*time.Millisecond {
+		t.Fatalf("an operator's own timeout was not kept: %v %v", pc, err)
+	}
+}
+
+// The metrics are off unless an address is named, and named, they are served
+// on that address alone, never on the proxy's own, where every path belongs to
+// wardryx.
+func TestTheProxyMetricsAreOffUnlessAnAddressIsNamed(t *testing.T) {
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+	proxyEnv(t, nil)
+	pc, err := loadProxyConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := buildProxyRuntime(pc, discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pc.metricsAddr != "" || rt.metrics != nil {
+		t.Fatalf("metrics on with no address: %q %v", pc.metricsAddr, rt.metrics)
+	}
+
+	proxyEnv(t, map[string]string{"TYPRYX_PROXY_METRICS_ADDR": "127.0.0.1:9330"})
+	pc, err = loadProxyConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs strings.Builder
+	rt, err = buildProxyRuntime(pc, slog.New(slog.NewTextHandler(&logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.metrics == nil || rt.metrics.Addr != "127.0.0.1:9330" {
+		t.Fatalf("metrics server: %+v", rt.metrics)
+	}
+	rec := httptest.NewRecorder()
+	rt.metrics.Handler.ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "typryx_proxy_decisions_total 0") {
+		t.Fatalf("the metrics listener does not serve the counters: %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(logs.String(), "metrics=127.0.0.1:9330") {
+		t.Fatalf("the boot line does not name the metrics address: %s", logs.String())
+	}
+}
+
+func TestAnUnusableMetricsAddressRefusesToStartNamingTheVariable(t *testing.T) {
+	for _, v := range []string{"nope", "127.0.0.1:", "127.0.0.1:http", "127.0.0.1:70000", "127.0.0.1:4330"} {
+		t.Run(v, func(t *testing.T) {
+			proxyEnv(t, map[string]string{"TYPRYX_PROXY_METRICS_ADDR": v})
+			_, err := loadProxyConfig()
+			if err == nil || !strings.Contains(err.Error(), "TYPRYX_PROXY_METRICS_ADDR") {
+				t.Fatalf("accepted or not named: %v", err)
+			}
+			var ce *configError
+			if !isConfigError(err, &ce) {
+				t.Errorf("not a configError (exit 2): %v", err)
+			}
+		})
 	}
 }
 
