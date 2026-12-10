@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,30 +18,30 @@ import (
 const (
 	defaultProxyAddr = "127.0.0.1:4330"
 	// defaultProxyAskTimeoutMS is the most one ask may add to a decision. It has
-	// to fit a hosted backend reached from a region far from it: run J1
-	// (2026-12-10, a node in AWS eu-central-1) timed 20 direct calls to Jev at
-	// p50 166 ms, p95 and slowest 236 ms, and typryx's own asks over 434
-	// questions the same day at p95 197 ms (224 ms for action.risk_class). With
-	// the earlier default of 150 ms, 11 of 20 decisions reached wardryx with no
-	// signal. 500 ms is about twice the slowest call measured, rounded up: room
-	// for a slower TLS handshake or a busier hour, while a backend that is down
-	// still costs a decision at most half a second. A local model answers well
-	// inside it either way. TYPRYX_PROXY_ASK_TIMEOUT_MS overrides it.
+	// to fit a hosted backend reached from a region far from it. Two runs from
+	// a node in AWS eu-central-1 on 2026-12-10 measured Jev: J1 timed 20 direct
+	// calls at p50 166 ms and slowest 236 ms, and with the earlier default of
+	// 150 ms 11 of 20 decisions reached wardryx with no signal; J3 timed
+	// typryx's own asks, 365 answers over the evaluation split, at p50 145 ms,
+	// p95 197 ms, p99 255 ms and slowest 384 ms. 500 ms sits above every one of
+	// the 385 calls measured, 30% above the slowest and about twice the p99:
+	// room for a slower TLS handshake or a busier hour, while a backend that is
+	// down still costs a decision at most half a second. A local model answers
+	// well inside it either way. TYPRYX_PROXY_ASK_TIMEOUT_MS overrides it, and
+	// the proxy's own metrics show the share of asks that timed out.
 	defaultProxyAskTimeoutMS = 500
 	maxProxyAskTimeoutMS     = 5000
 )
 
 // proxyConfig is the service configuration (the same backend, templates, caps,
 // journal and credentials as `typryx serve`, validated the same way) plus the
-// four settings only the proxy has.
+// five settings only the proxy has.
 type proxyConfig struct {
 	*config
-	upstream   *url.URL
-	askTimeout time.Duration
-	template   string
-	// metricsAddr is not read yet: this commit carries the tests that define
-	// it, so they can be seen failing in CI first.
-	metricsAddr string
+	upstream    *url.URL
+	askTimeout  time.Duration
+	template    string
+	metricsAddr string // "": no metrics listener
 }
 
 // proxyRefuseOpenBind is door.RefuseOpenBind for the proxy: the same rule, named
@@ -100,7 +101,30 @@ func loadProxyConfig() (*proxyConfig, error) {
 				fmt.Sprintf("names the field %q, and a tool call carries only tool, arguments and target", f))
 		}
 	}
-	return &proxyConfig{config: cfg, upstream: u, askTimeout: time.Duration(ms) * time.Millisecond, template: name}, nil
+	metricsAddr := os.Getenv("TYPRYX_PROXY_METRICS_ADDR")
+	if metricsAddr != "" {
+		if why := checkListenAddr(metricsAddr); why != "" {
+			return nil, badVar("TYPRYX_PROXY_METRICS_ADDR", metricsAddr, why)
+		}
+		if metricsAddr == cfg.addr {
+			return nil, badVar("TYPRYX_PROXY_METRICS_ADDR", metricsAddr,
+				"must differ from TYPRYX_PROXY_ADDR: every path on the proxy's own address belongs to wardryx")
+		}
+	}
+	return &proxyConfig{config: cfg, upstream: u, askTimeout: time.Duration(ms) * time.Millisecond, template: name, metricsAddr: metricsAddr}, nil
+}
+
+// checkListenAddr says why addr is not a host:port to listen on, or "".
+func checkListenAddr(addr string) string {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "must be host:port, e.g. 127.0.0.1:9330"
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return "must name a port from 1 to 65535"
+	}
+	return ""
 }
 
 // buildProxyRuntime wires the same service `typryx serve` runs behind a reverse
@@ -119,6 +143,16 @@ func buildProxyRuntime(pc *proxyConfig, log *slog.Logger) (*runtime, error) {
 		Log:        log,
 	})
 	rt.onShutdown = p.LogSummary
+	if pc.metricsAddr != "" {
+		// Counts only, never anything a request carried, so this listener needs
+		// no credential; it is its own address because every path on the
+		// proxy's address is forwarded to wardryx.
+		rt.metrics = &http.Server{
+			Addr:              pc.metricsAddr,
+			Handler:           p.MetricsHandler(),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+	}
 	rt.server = &http.Server{
 		Addr:              pc.addr,
 		Handler:           p,
@@ -127,11 +161,19 @@ func buildProxyRuntime(pc *proxyConfig, log *slog.Logger) (*runtime, error) {
 	log.Info("typryx wardryx-proxy listening",
 		"version", version, "addr", pc.addr, "upstream_host", pc.upstream.Host,
 		"template", pc.template, "ask_timeout", pc.askTimeout.String(),
+		"metrics", metricsState(pc.metricsAddr),
 		"backend", pc.backendName, "credentials_required", pc.keys.Configured(),
 		"journal", journalState(pc.eventsPath),
 		"calls_per_hour", capState(pc.maxCallsPerHour),
 		"usd_per_day", usdCapState(pc.maxUsdPerDay))
 	return rt, nil
+}
+
+func metricsState(addr string) string {
+	if addr == "" {
+		return "off"
+	}
+	return addr
 }
 
 func runWardryxProxy(log *slog.Logger) error {

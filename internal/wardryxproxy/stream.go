@@ -1,30 +1,441 @@
 package wardryxproxy
 
 import (
+	"bufio"
+	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 )
 
-// The scanner is not built yet: this commit carries the tests that define it,
-// so they can be seen failing in CI before the implementation lands.
+// A decide body over MaxBufferedBodyBytes is not read whole. It goes through
+// scanDecide, which copies it compactly except for the arguments of its tool
+// call, and keeps those only up to the cap: the one part of such a body the
+// oversize rule needs to see is whether the arguments fit, and a body that is
+// large for any other reason is one wardryx refuses anyway. Memory is bounded
+// by MaxBufferedBodyBytes plus the cap, however large the body.
 
 var (
-	errTooLarge  = errors.New("too large")
-	errMalformed = errors.New("malformed")
+	// errTooLarge: the body is over MaxBodyBytes, or what is left of it once
+	// the arguments are taken out is still over MaxBufferedBodyBytes.
+	errTooLarge = errors.New("the body is too large for wardryx")
+	// errMalformed: not one JSON object.
+	errMalformed = errors.New("the body is not one JSON object")
 )
 
+// maxScanDepth bounds nesting, the same bound encoding/json applies.
+const maxScanDepth = 10000
+
+// maxMatchedKeyBytes is the longest raw key compared against a field name:
+// "arguments" written entirely in \u escapes is 54 bytes, so a longer key can
+// never be one.
+const maxMatchedKeyBytes = 64
+
+// scanResult is what scanDecide found.
 type scanResult struct {
-	Body    []byte
+	// Body is the body, compact, with every arguments member of the last
+	// top-level tool_call object taken out.
+	Body []byte
+	// SawArgs says the last tool_call object had an arguments member.
 	SawArgs bool
-	Args    []byte
-	Over    bool
+	// Args is the compact value of the last arguments member, when it fit.
+	Args []byte
+	// Over says that value was over the cap as compact JSON.
+	Over bool
 }
 
-func scanDecide(r io.Reader, limit int64, outLimit, argsCap int) (scanResult, error) {
-	return scanResult{}, errMalformed
+type scanner struct {
+	r       *bufio.Reader
+	read    int64
+	limit   int64
+	out     limitedBuffer
+	args    capBuffer
+	sawArgs bool
+	depth   int
 }
+
+// limitedBuffer is a buffer that refuses to grow past its limit.
+type limitedBuffer struct {
+	b     bytes.Buffer
+	limit int
+}
+
+func (l *limitedBuffer) WriteByte(c byte) error {
+	if l.b.Len() >= l.limit {
+		return errTooLarge
+	}
+	return l.b.WriteByte(c)
+}
+
+// capBuffer keeps at most cap+1 bytes and says whether more were written.
+type capBuffer struct {
+	b   bytes.Buffer
+	cap int
+}
+
+func (c *capBuffer) WriteByte(x byte) error {
+	if c.b.Len() <= c.cap {
+		return c.b.WriteByte(x)
+	}
+	return nil
+}
+
+func (c *capBuffer) over() bool { return c.b.Len() > c.cap }
+
+// discard is where nothing goes.
+type discard struct{}
+
+func (discard) WriteByte(byte) error { return nil }
+
+type sink interface{ WriteByte(byte) error }
+
+// scanDecide reads at most limit bytes of r (more is errTooLarge) and returns
+// the body with its tool call's arguments taken out, kept compact in Args up to
+// argsCap bytes.
+func scanDecide(r io.Reader, limit int64, outLimit, argsCap int) (scanResult, error) {
+	s := &scanner{limit: limit, out: limitedBuffer{limit: outLimit}, args: capBuffer{cap: argsCap}}
+	s.r = bufio.NewReaderSize(readCounter{r, s}, 32<<10)
+	c, err := s.next()
+	if err != nil {
+		return scanResult{}, err
+	}
+	if c != '{' {
+		return scanResult{}, errMalformed
+	}
+	if err := s.object(&s.out, levelTop); err != nil {
+		return scanResult{}, err
+	}
+	if _, err := s.next(); err != io.EOF {
+		if err == nil {
+			err = errMalformed
+		}
+		return scanResult{}, err
+	}
+	res := scanResult{Body: s.out.b.Bytes(), SawArgs: s.sawArgs, Over: s.args.over()}
+	if s.sawArgs && !res.Over {
+		res.Args = s.args.b.Bytes()
+	}
+	return res, nil
+}
+
+// readCounter counts what the scanner has read and stops at its limit.
+type readCounter struct {
+	r io.Reader
+	s *scanner
+}
+
+func (rc readCounter) Read(p []byte) (int, error) {
+	n, err := rc.r.Read(p)
+	rc.s.read += int64(n)
+	if rc.s.read > rc.s.limit {
+		return n, errTooLarge
+	}
+	return n, err
+}
+
+type level int
 
 const (
-	maxScanDepth       = 10000
-	maxMatchedKeyBytes = 64
+	levelTop      level = iota // the body itself
+	levelToolCall              // the top-level tool_call object
+	levelOther
 )
+
+// next returns the next byte that is not JSON whitespace.
+func (s *scanner) next() (byte, error) {
+	for {
+		c, err := s.r.ReadByte()
+		if err != nil {
+			return 0, err
+		}
+		switch c {
+		case ' ', '\t', '\n', '\r':
+			continue
+		}
+		return c, nil
+	}
+}
+
+// readErr turns the end of the input inside a value into errMalformed.
+func readErr(err error) error {
+	if err == io.EOF {
+		return errMalformed
+	}
+	return err
+}
+
+func (s *scanner) value(w sink, lv level) error {
+	c, err := s.next()
+	if err != nil {
+		return readErr(err)
+	}
+	switch {
+	case c == '{':
+		return s.object(w, lv)
+	case c == '[':
+		return s.array(w)
+	case c == '"':
+		if err := w.WriteByte('"'); err != nil {
+			return err
+		}
+		return s.str(w)
+	case c == '-' || (c >= '0' && c <= '9') || c == 't' || c == 'f' || c == 'n':
+		if err := w.WriteByte(c); err != nil {
+			return err
+		}
+		for {
+			b, err := s.r.ReadByte()
+			if err != nil {
+				return readErr(err)
+			}
+			if !(b == '-' || b == '+' || b == '.' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) {
+				return s.r.UnreadByte()
+			}
+			if err := w.WriteByte(b); err != nil {
+				return err
+			}
+		}
+	}
+	return errMalformed
+}
+
+// str copies a string whose opening quote was already read and written.
+func (s *scanner) str(w sink) error {
+	for {
+		b, err := s.r.ReadByte()
+		if err != nil {
+			return readErr(err)
+		}
+		if b < 0x20 {
+			return errMalformed
+		}
+		if err := w.WriteByte(b); err != nil {
+			return err
+		}
+		switch b {
+		case '"':
+			return nil
+		case '\\':
+			e, err := s.r.ReadByte()
+			if err != nil {
+				return readErr(err)
+			}
+			if err := w.WriteByte(e); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (s *scanner) array(w sink) error {
+	if s.depth++; s.depth > maxScanDepth {
+		return errMalformed
+	}
+	defer func() { s.depth-- }()
+	if err := w.WriteByte('['); err != nil {
+		return err
+	}
+	c, err := s.next()
+	if err != nil {
+		return readErr(err)
+	}
+	if c == ']' {
+		return w.WriteByte(']')
+	}
+	if err := s.r.UnreadByte(); err != nil {
+		return err
+	}
+	for {
+		if err := s.value(w, levelOther); err != nil {
+			return err
+		}
+		c, err := s.next()
+		if err != nil {
+			return readErr(err)
+		}
+		switch c {
+		case ']':
+			return w.WriteByte(']')
+		case ',':
+			if err := w.WriteByte(','); err != nil {
+				return err
+			}
+		default:
+			return errMalformed
+		}
+	}
+}
+
+// object copies an object whose opening brace was already read. In the body it
+// finds tool_call; in tool_call it takes every arguments member out.
+func (s *scanner) object(w sink, lv level) error {
+	if s.depth++; s.depth > maxScanDepth {
+		return errMalformed
+	}
+	defer func() { s.depth-- }()
+	if lv == levelToolCall {
+		// A later tool_call replaces an earlier one, as it does for a decoder.
+		s.sawArgs = false
+		s.args.b.Reset()
+	}
+	if err := w.WriteByte('{'); err != nil {
+		return err
+	}
+	c, err := s.next()
+	if err != nil {
+		return readErr(err)
+	}
+	if c == '}' {
+		return w.WriteByte('}')
+	}
+	wrote := false
+	for {
+		if c != '"' {
+			return errMalformed
+		}
+		name, err := s.key(w, lv, &wrote)
+		if err != nil {
+			return err
+		}
+		c, err = s.next()
+		if err != nil {
+			return readErr(err)
+		}
+		if c != ':' {
+			return errMalformed
+		}
+		switch {
+		case lv == levelToolCall && strings.EqualFold(name, "arguments"):
+			s.sawArgs = true
+			s.args.b.Reset()
+			if err := s.value(&s.args, levelOther); err != nil {
+				return err
+			}
+		case lv == levelTop && name == "tool_call":
+			if err := w.WriteByte(':'); err != nil {
+				return err
+			}
+			c, err := s.next()
+			if err != nil {
+				return readErr(err)
+			}
+			if err := s.r.UnreadByte(); err != nil {
+				return err
+			}
+			next := levelOther
+			if c == '{' {
+				next = levelToolCall
+			}
+			if err := s.value(w, next); err != nil {
+				return err
+			}
+		default:
+			if err := w.WriteByte(':'); err != nil {
+				return err
+			}
+			if err := s.value(w, levelOther); err != nil {
+				return err
+			}
+		}
+		c, err = s.next()
+		if err != nil {
+			return readErr(err)
+		}
+		switch c {
+		case '}':
+			return w.WriteByte('}')
+		case ',':
+			c, err = s.next()
+			if err != nil {
+				return readErr(err)
+			}
+		default:
+			return errMalformed
+		}
+	}
+}
+
+// key reads a member's key, whose opening quote was already read, and writes
+// it (with the comma before it) unless it names the arguments of the tool
+// call, which are taken out. It returns the key, unescaped, when it is short
+// enough to be a name this scanner looks for.
+func (s *scanner) key(w sink, lv level, wrote *bool) (string, error) {
+	if lv == levelOther {
+		if err := s.comma(w, wrote); err != nil {
+			return "", err
+		}
+		if err := w.WriteByte('"'); err != nil {
+			return "", err
+		}
+		return "", s.str(w)
+	}
+	// Keep the key until it is known; a long one is streamed.
+	var kept []byte
+	for {
+		b, err := s.r.ReadByte()
+		if err != nil {
+			return "", readErr(err)
+		}
+		if b < 0x20 {
+			return "", errMalformed
+		}
+		kept = append(kept, b)
+		if b == '"' {
+			break
+		}
+		if b == '\\' {
+			e, err := s.r.ReadByte()
+			if err != nil {
+				return "", readErr(err)
+			}
+			kept = append(kept, e)
+		}
+		if len(kept) > maxMatchedKeyBytes {
+			// Too long to be a name looked for: write what was kept and copy
+			// the rest, which starts on a clean boundary.
+			if err := s.comma(w, wrote); err != nil {
+				return "", err
+			}
+			if err := w.WriteByte('"'); err != nil {
+				return "", err
+			}
+			for _, c := range kept {
+				if err := w.WriteByte(c); err != nil {
+					return "", err
+				}
+			}
+			return "", s.str(w)
+		}
+	}
+	// kept is the key's bytes and its closing quote.
+	var name string
+	if json.Unmarshal(append([]byte{'"'}, kept...), &name) != nil {
+		return "", errMalformed
+	}
+	if lv == levelToolCall && strings.EqualFold(name, "arguments") {
+		return name, nil
+	}
+	if err := s.comma(w, wrote); err != nil {
+		return "", err
+	}
+	if err := w.WriteByte('"'); err != nil {
+		return "", err
+	}
+	for _, b := range kept {
+		if err := w.WriteByte(b); err != nil {
+			return "", err
+		}
+	}
+	return name, nil
+}
+
+func (s *scanner) comma(w sink, wrote *bool) error {
+	if *wrote {
+		if err := w.WriteByte(','); err != nil {
+			return err
+		}
+	}
+	*wrote = true
+	return nil
+}

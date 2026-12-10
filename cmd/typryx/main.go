@@ -571,7 +571,8 @@ type runtime struct {
 	// onShutdown, when set, runs once the server has stopped (the
 	// wardryx-proxy's last summary line).
 	onShutdown func()
-	// metrics is not built yet (see the tests that define it).
+	// metrics, when set, is a second listener served beside server and
+	// stopped with it (the wardryx-proxy's counters).
 	metrics *http.Server
 }
 
@@ -747,12 +748,19 @@ func serveRuntime(rt *runtime, log *slog.Logger) error {
 		}()
 	}
 
-	errc := make(chan error, 1)
+	errc := make(chan error, 2)
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errc <- err
 		}
 	}()
+	if rt.metrics != nil {
+		go func() {
+			if err := rt.metrics.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errc <- fmt.Errorf("metrics listener: %w", err)
+			}
+		}()
+	}
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
@@ -769,6 +777,11 @@ func serveRuntime(rt *runtime, log *slog.Logger) error {
 		log.Warn("the record is incomplete", "skipped_no_agent_id", skipped, "write_failures", failed)
 	}
 	err := srv.Shutdown(ctx)
+	if rt.metrics != nil {
+		if merr := rt.metrics.Shutdown(ctx); err == nil {
+			err = merr
+		}
+	}
 	if rt.onShutdown != nil {
 		rt.onShutdown()
 	}
