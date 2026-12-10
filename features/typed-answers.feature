@@ -748,6 +748,18 @@ Feature: Typed answers, as an option a customer adds to the stack
     When the scanner reads each and the JSON decoder reads the same
     Then both find the same arguments and the same rest of the body
 
+  # @test:TestTheScannerRefusesWhatIsNotOneBoundedObject
+  Scenario: The scanner refuses a large body that is not valid JSON, even in arguments it would drop
+    Given large bodies with a bad escape, a cut-off literal, a malformed number, or malformed arguments over the cap
+    When the scanner reads them
+    Then each is refused as malformed and never passed on
+
+  # @test:TestTheScannerTakesTheLastToolCallWhateverItIs
+  Scenario: A later tool_call replaces an earlier one in a large body
+    Given a body with a tool call carrying arguments, followed by another tool_call that is null, text, a list or an object without arguments
+    When the scanner reads it
+    Then the earlier call's arguments are not taken as the body's
+
   # @test:TestADecisionIsNotCountedWhileItsAskIsInFlight
   Scenario: An ask in flight is not counted as a decision without a signal
     Given a decision whose ask has reached the backend and not returned

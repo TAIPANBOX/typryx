@@ -375,15 +375,13 @@ func (p *Proxy) signLarge(r *http.Request, agent string, head []byte) int {
 		}
 		return http.StatusRequestEntityTooLarge
 	}
-	if !res.SawArgs {
+	// Only a named tool call carrying arguments is one the rule applies to.
+	var obj map[string]json.RawMessage
+	if !res.SawArgs || json.Unmarshal(res.Body, &obj) != nil || !namedCall(obj["tool_call"]) {
 		return http.StatusRequestEntityTooLarge
 	}
 	body := res.Body
 	if !res.Over {
-		var obj map[string]json.RawMessage
-		if json.Unmarshal(body, &obj) != nil || obj == nil {
-			return http.StatusRequestEntityTooLarge
-		}
 		b, ok := withCall(obj, obj["tool_call"], res.Args)
 		if !ok {
 			return http.StatusRequestEntityTooLarge
@@ -399,6 +397,14 @@ func (p *Proxy) signLarge(r *http.Request, agent string, head []byte) int {
 	}
 	setBody(r, out)
 	return 0
+}
+
+// namedCall says rawCall is a tool call object with a name that is not blank,
+// the test rewrite applies before it treats a request as a decision.
+func namedCall(rawCall json.RawMessage) bool {
+	var tc toolCall
+	var name string
+	return json.Unmarshal(rawCall, &tc) == nil && json.Unmarshal(tc.Name, &name) == nil && strings.TrimSpace(name) != ""
 }
 
 // setBody replaces r's body with b.
@@ -559,6 +565,7 @@ func (p *Proxy) rewrite(ctx context.Context, agent string, body []byte, argsDrop
 	})
 	if err != nil {
 		outcome = ReasonInvalid
+		p.noSignalFor(outcome)
 		return unsigned()
 	}
 	list, err := marshal(append(existing, sig))

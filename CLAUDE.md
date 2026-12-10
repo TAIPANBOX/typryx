@@ -824,7 +824,10 @@ in the plan.
     without holding such a body in memory: up to `MaxBufferedBodyBytes` (1 MiB
     and 64 KiB) it is read whole, and beyond that it is scanned as it arrives
     (`scanDecide`), keeping at most that much of the rest plus the arguments
-    cap, and is sent on compact. A decide body over 16 MiB, not a single JSON
+    cap, and is sent on compact. The scanner checks the whole body against
+    the JSON grammar, the arguments it drops included, so a malformed body is
+    never repaired into one wardryx accepts, and a later `tool_call` replaces
+    an earlier one whatever its value, as in the small-body path. A decide body over 16 MiB, not a single JSON
     object, or over `MaxBufferedBodyBytes` with no named tool call carrying
     arguments, or still over it without its arguments and whitespace, is
     refused with a 413 and never forwarded, as wardryx would refuse it. A body the proxy
@@ -846,6 +849,7 @@ in the plan.
     `TestTheScannerCopiesLongKeysWhole`,
     `TestTheScannerRefusesWhatIsNotOneBoundedObject`,
     `TestTheScannerKeepsNoMoreOfTheArgumentsThanTheCap`,
+    `TestTheScannerTakesTheLastToolCallWhateverItIs`,
     `TestTheScannerSurvivesHostileBytes` (200 seeds) in `internal/wardryxproxy`;
     gate: `scripts/caps-match.sh`, teeth in `scripts/gates-have-teeth.sh`;
     mutants named in the PR, each caught)*

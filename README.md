@@ -13,7 +13,7 @@ and recorded.
 ![Go 1.27](https://img.shields.io/badge/Go-1.27-4493f8)
 ![one direct dependency](https://img.shields.io/badge/direct%20dependency-one-2dd4bf)
 ![license Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-9aa7b8)
-![tests](https://img.shields.io/badge/tests-1165-brightgreen)
+![tests](https://img.shields.io/badge/tests-1178-brightgreen)
 
 </div>
 
@@ -361,7 +361,8 @@ broker's own default body bound) rather than wardryx's 1 MiB, without holding it
 body up to 1 MiB and 64 KiB is read whole, and a larger one is scanned as it arrives, keeping at
 most that much of the rest of the body plus 12 KiB of the arguments, whatever their size. Such
 a body goes on to wardryx under the same rule as a small one, sent compact as the broker sends
-its own. A decide body is refused at once with a 413 and never forwarded, the answer wardryx
+its own. The scan checks the whole body as JSON, dropped arguments included, so a malformed body
+is never repaired into one wardryx would accept. A decide body is refused at once with a 413 and never forwarded, the answer wardryx
 would give it, when it is over 16 MiB, is not a single JSON object, or is over 1 MiB and 64 KiB
 and either has no tool call with a name and arguments for the rule to apply to, or is still
 over that size once its arguments and whitespace are taken out. When the proxy adds a signal it re-encodes the
@@ -1223,7 +1224,7 @@ govulncheck ./...
 
 `gosec` and `govulncheck` also run in CI's `security` job; CLAUDE.md asks for them before every push.
 
-534 tests. That is the number of `func Test` functions in the suite. The badge's 1119
+535 tests. That is the number of `func Test` functions in the suite. The badge's 1119
 counts every `=== RUN` line, subtests included, and `scripts/readme-numbers.sh` measures
 both and fails if either stated number drifts. `go test ./... -race` covers every package;
 `internal/manifest` builds and starts the real binary to prove `components.json` against

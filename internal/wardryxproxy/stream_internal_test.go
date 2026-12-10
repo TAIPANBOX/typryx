@@ -168,6 +168,19 @@ func TestTheScannerRefusesWhatIsNotOneBoundedObject(t *testing.T) {
 		{"a value that is not one", `{"a":}`, 1 << 20, 1 << 20, errMalformed},
 		{"nested past the bound", "{\"a\":" + strings.Repeat("[", maxScanDepth+1), 1 << 30, 1 << 30, errMalformed},
 		{"empty", ``, 1 << 20, 1 << 20, errMalformed},
+		{"an escape that is not one", `{"a":"\x"}`, 1 << 20, 1 << 20, errMalformed},
+		{"a unicode escape that is not hex", `{"a":"\u12g4"}`, 1 << 20, 1 << 20, errMalformed},
+		{"a cut-off true", `{"a":tru}`, 1 << 20, 1 << 20, errMalformed},
+		{"a misspelt null", `{"a":nul}`, 1 << 20, 1 << 20, errMalformed},
+		{"a word that is no literal", `{"a":trueish}`, 1 << 20, 1 << 20, errMalformed},
+		{"a leading zero", `{"a":01}`, 1 << 20, 1 << 20, errMalformed},
+		{"a bare minus", `{"a":-}`, 1 << 20, 1 << 20, errMalformed},
+		{"a dot with no digits", `{"a":1.}`, 1 << 20, 1 << 20, errMalformed},
+		{"an exponent with no digits", `{"a":1e+}`, 1 << 20, 1 << 20, errMalformed},
+		{"a number with letters", `{"a":12ab}`, 1 << 20, 1 << 20, errMalformed},
+		// Arguments the rule would drop are still read as JSON: the proxy does
+		// not pass on a body wardryx would refuse as malformed.
+		{"malformed arguments over the cap", `{"tool_call":{"name":"t","arguments":t` + strings.Repeat("r", 100) + `}}`, 1 << 20, 1 << 20, errMalformed},
 		{"over the read limit", `{"a":"` + strings.Repeat("x", 100) + `"}`, 50, 1 << 20, errTooLarge},
 		{"what is kept is over its limit", `{"a":"` + strings.Repeat("x", 100) + `"}`, 1 << 20, 50, errTooLarge},
 	}
@@ -220,6 +233,9 @@ func TestTheScannerSurvivesHostileBytes(t *testing.T) {
 		got, err := scanDecide(bytes.NewReader(b), 1<<20, 1<<20, testArgsCap)
 		var obj map[string]json.RawMessage
 		if json.Unmarshal(b, &obj) != nil || obj == nil {
+			if err == nil && !json.Valid(b) {
+				t.Fatalf("seed %d: a body that is not JSON was accepted\n%q", seed, b)
+			}
 			continue
 		}
 		if err != nil {
@@ -227,6 +243,22 @@ func TestTheScannerSurvivesHostileBytes(t *testing.T) {
 		}
 		if want := reference(t, b); !sameJSON(got.Body, want.Body) || got.Over != want.Over || !bytes.Equal(got.Args, want.Args) {
 			t.Fatalf("seed %d: disagrees with encoding/json\n got %s\nwant %s", seed, got.Body, want.Body)
+		}
+	}
+}
+
+// A later tool_call replaces an earlier one whatever its value, as it does in
+// the map the small-body path decodes, so arguments of a replaced call are not
+// the arguments of the body.
+func TestTheScannerTakesTheLastToolCallWhateverItIs(t *testing.T) {
+	for _, later := range []string{`null`, `"x"`, `[1]`, `{"name":"u"}`} {
+		body := `{"tool_call":{"name":"t","arguments":{"a":1}},"tool_call":` + later + `}`
+		got, err := scanDecide(strings.NewReader(body), 1<<20, 1<<20, testArgsCap)
+		if err != nil {
+			t.Fatalf("%s: %v", later, err)
+		}
+		if got.SawArgs || got.Args != nil {
+			t.Fatalf("later tool_call %s: the replaced call's arguments were kept (saw %v, args %s)", later, got.SawArgs, got.Args)
 		}
 	}
 }

@@ -681,6 +681,7 @@ func TestALargeBodyTheRuleDoesNotShortenIsRefusedAsWardryxWould(t *testing.T) {
 		// nothing to apply to, so the proxy does not repair a body wardryx would
 		// refuse.
 		"padding and no args": decideBody(`,"tool_call":{"name":"t"}` + strings.Repeat(" ", wardryxproxy.MaxBufferedBodyBytes)),
+		"padding and no name": decideBody(`,"tool_call":{"arguments":{"a":1}}` + strings.Repeat(" ", wardryxproxy.MaxBufferedBodyBytes)),
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t, rigOpts{back: destructive()})

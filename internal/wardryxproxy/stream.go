@@ -175,16 +175,57 @@ func (s *scanner) value(w sink, lv level) error {
 			return err
 		}
 		return s.str(w)
-	case c == '-' || (c >= '0' && c <= '9') || c == 't' || c == 'f' || c == 'n':
-		if err := w.WriteByte(c); err != nil {
+	case c == 't':
+		return s.literal(w, "true")
+	case c == 'f':
+		return s.literal(w, "false")
+	case c == 'n':
+		return s.literal(w, "null")
+	case c == '-' || (c >= '0' && c <= '9'):
+		return s.number(w, c)
+	}
+	return errMalformed
+}
+
+// literal copies true, false or null, whose first byte was already read. A
+// letter after it is caught by the caller, which expects a separator.
+func (s *scanner) literal(w sink, word string) error {
+	if err := w.WriteByte(word[0]); err != nil {
+		return err
+	}
+	for i := 1; i < len(word); i++ {
+		b, err := s.r.ReadByte()
+		if err != nil {
+			return readErr(err)
+		}
+		if b != word[i] {
+			return errMalformed
+		}
+		if err := w.WriteByte(b); err != nil {
 			return err
 		}
-		for {
-			b, err := s.r.ReadByte()
+	}
+	return nil
+}
+
+// number copies a number, whose first byte was already read, checking it
+// against the JSON grammar: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+// It streams, so a long number costs nothing but its bytes.
+func (s *scanner) number(w sink, first byte) error {
+	read := func() (byte, error) {
+		b, err := s.r.ReadByte()
+		return b, readErr(err)
+	}
+	digits := func(min int) error {
+		for n := 0; ; n++ {
+			b, err := read()
 			if err != nil {
-				return readErr(err)
+				return err
 			}
-			if !(b == '-' || b == '+' || b == '.' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) {
+			if b < '0' || b > '9' {
+				if n < min {
+					return errMalformed
+				}
 				return s.r.UnreadByte()
 			}
 			if err := w.WriteByte(b); err != nil {
@@ -192,7 +233,61 @@ func (s *scanner) value(w sink, lv level) error {
 			}
 		}
 	}
-	return errMalformed
+	if err := w.WriteByte(first); err != nil {
+		return err
+	}
+	c := first
+	if c == '-' {
+		b, err := read()
+		if err != nil {
+			return err
+		}
+		if b < '0' || b > '9' {
+			return errMalformed
+		}
+		if err := w.WriteByte(b); err != nil {
+			return err
+		}
+		c = b
+	}
+	if c != '0' {
+		if err := digits(0); err != nil {
+			return err
+		}
+	}
+	b, err := read()
+	if err != nil {
+		return err
+	}
+	if b == '.' {
+		if err := w.WriteByte(b); err != nil {
+			return err
+		}
+		if err := digits(1); err != nil {
+			return err
+		}
+		if b, err = read(); err != nil {
+			return err
+		}
+	}
+	if b == 'e' || b == 'E' {
+		if err := w.WriteByte(b); err != nil {
+			return err
+		}
+		sign, err := read()
+		if err != nil {
+			return err
+		}
+		if sign == '+' || sign == '-' {
+			if err := w.WriteByte(sign); err != nil {
+				return err
+			}
+		} else if err := s.r.UnreadByte(); err != nil {
+			return err
+		}
+		return digits(1)
+	}
+	return s.r.UnreadByte()
 }
 
 // str copies a string whose opening quote was already read and written.
@@ -212,15 +307,53 @@ func (s *scanner) str(w sink) error {
 		case '"':
 			return nil
 		case '\\':
-			e, err := s.r.ReadByte()
-			if err != nil {
-				return readErr(err)
-			}
-			if err := w.WriteByte(e); err != nil {
+			if err := s.escape(w); err != nil {
 				return err
 			}
 		}
 	}
+}
+
+// escape copies the rest of an escape whose backslash was already read and
+// written, refusing one JSON does not have.
+func (s *scanner) escape(w sink) error {
+	esc, err := s.escapeBytes()
+	if err != nil {
+		return err
+	}
+	for _, b := range esc {
+		if err := w.WriteByte(b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// escapeBytes reads the rest of an escape whose backslash was already read:
+// one of "\/bfnrt, or u and four hex digits.
+func (s *scanner) escapeBytes() ([]byte, error) {
+	e, err := s.r.ReadByte()
+	if err != nil {
+		return nil, readErr(err)
+	}
+	switch e {
+	case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+		return []byte{e}, nil
+	case 'u':
+		out := []byte{e}
+		for i := 0; i < 4; i++ {
+			h, err := s.r.ReadByte()
+			if err != nil {
+				return nil, readErr(err)
+			}
+			if !(h >= '0' && h <= '9' || h >= 'a' && h <= 'f' || h >= 'A' && h <= 'F') {
+				return nil, errMalformed
+			}
+			out = append(out, h)
+		}
+		return out, nil
+	}
+	return nil, errMalformed
 }
 
 func (s *scanner) array(w sink) error {
@@ -269,11 +402,6 @@ func (s *scanner) object(w sink, lv level) error {
 		return errMalformed
 	}
 	defer func() { s.depth-- }()
-	if lv == levelToolCall {
-		// A later tool_call replaces an earlier one, as it does for a decoder.
-		s.sawArgs = false
-		s.args.b.Reset()
-	}
 	if err := w.WriteByte('{'); err != nil {
 		return err
 	}
@@ -308,6 +436,10 @@ func (s *scanner) object(w sink, lv level) error {
 				return err
 			}
 		case lv == levelTop && name == "tool_call":
+			// A later tool_call replaces an earlier one whatever its value, as
+			// it does in the map the small-body path decodes.
+			s.sawArgs = false
+			s.args.b.Reset()
 			if err := w.WriteByte(':'); err != nil {
 				return err
 			}
@@ -380,11 +512,11 @@ func (s *scanner) key(w sink, lv level, wrote *bool) (string, error) {
 			break
 		}
 		if b == '\\' {
-			e, err := s.r.ReadByte()
+			esc, err := s.escapeBytes()
 			if err != nil {
-				return "", readErr(err)
+				return "", err
 			}
-			kept = append(kept, e)
+			kept = append(kept, esc...)
 		}
 		if len(kept) > maxMatchedKeyBytes {
 			// Too long to be a name looked for: write what was kept and copy
