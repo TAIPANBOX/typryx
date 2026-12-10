@@ -1224,14 +1224,14 @@ govulncheck ./...
 
 `gosec` and `govulncheck` also run in CI's `security` job; CLAUDE.md asks for them before every push.
 
-538 tests. That is the number of `func Test` functions in the suite. The badge's 1119
+538 tests. That is the number of `func Test` functions in the suite. The badge's 1182
 counts every `=== RUN` line, subtests included, and `scripts/readme-numbers.sh` measures
 both and fails if either stated number drifts. `go test ./... -race` covers every package;
 `internal/manifest` builds and starts the real binary to prove `components.json` against
 what it actually does; CI's `image` job builds the Dockerfile on every push and pull
 request, pushing nowhere.
 
-Coverage in CI, the current figure: **93.8% of statements** on main, measured 2026-11-27 by
+Coverage in CI, the current figure: **94.0% of statements** on main, measured 2026-12-10 by
 `go test -race -coverprofile` in the `gate` job (typryx#49). `.coverage-floor` holds 92.8, a
 ratchet that only rises, with 90 as the stated target. The three paragraphs below are the
 older manual measurements of 2026-09-25 and 2026-09-30, kept as history.
