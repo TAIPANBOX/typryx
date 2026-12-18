@@ -13,7 +13,7 @@ and recorded.
 ![Go 1.27](https://img.shields.io/badge/Go-1.27-4493f8)
 ![one direct dependency](https://img.shields.io/badge/direct%20dependency-one-2dd4bf)
 ![license Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-9aa7b8)
-![tests](https://img.shields.io/badge/tests-1182-brightgreen)
+![tests](https://img.shields.io/badge/tests-1183-brightgreen)
 
 </div>
 
@@ -385,7 +385,9 @@ with 1,000 ms all ten decisions were right. 500 ms is above every one of the 385
 measured, 30% above the slowest and about twice the 99th percentile, while a backend that is
 down costs a decision at most half a second. A local model answers well within it. Set it
 lower only when the backend is close and fast, and watch the timeout share below after any
-change.
+change. When the ask timeout and the broker's own wait are set apart, keep the broker's wait
+longer than the ask: with one shared 250 ms and no MCP value, `failmode open` would let a
+slow call through.
 
 `TYPRYX_PROXY_METRICS_ADDR` (unset, off) names a second address where the proxy serves its
 counters in the Prometheus text format at `/metrics`: `typryx_proxy_decisions_total`,
@@ -1224,7 +1226,7 @@ govulncheck ./...
 
 `gosec` and `govulncheck` also run in CI's `security` job; CLAUDE.md asks for them before every push.
 
-538 tests. That is the number of `func Test` functions in the suite. The badge's 1182
+539 tests. That is the number of `func Test` functions in the suite. The badge's 1183
 counts every `=== RUN` line, subtests included, and `scripts/readme-numbers.sh` measures
 both and fails if either stated number drifts. `go test ./... -race` covers every package;
 `internal/manifest` builds and starts the real binary to prove `components.json` against

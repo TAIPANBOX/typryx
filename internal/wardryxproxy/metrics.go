@@ -42,7 +42,15 @@ func (p *Proxy) MetricsHandler() http.Handler {
 
 func (p *Proxy) writeMetrics(w io.Writer) {
 	st := p.Stats()
+	// Known reasons start at zero, so rate() sees the first burst of a reason
+	// and not a series that first appears already counting.
 	noSignal, upstream := map[string]int64{}, map[string]int64{}
+	for _, k := range []string{"unanswered:timeout", "unanswered:backend_error", ReasonArgumentsTruncated, ReasonArgumentsOverCap} {
+		noSignal[k] = 0
+	}
+	for _, k := range []string{"upstream_timeout", "upstream_unreachable"} {
+		upstream[k] = 0
+	}
 	for k, v := range st.NoSignal {
 		if strings.HasPrefix(k, "upstream_") {
 			upstream[k] = v
