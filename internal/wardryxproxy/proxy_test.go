@@ -1580,3 +1580,23 @@ func TestTheMetricsAnswerOnlyGETOnTheirPath(t *testing.T) {
 		}
 	}
 }
+
+// Every known reason is exported from the first scrape, at zero, so rate()
+// sees the first burst of timeouts instead of a series that appears already
+// counting (typryx#55).
+func TestTheMetricsExportEveryKnownReasonAtZero(t *testing.T) {
+	r := newRig(t, rigOpts{})
+	got := metricsOf(t, r.p)
+	for _, want := range []string{
+		`typryx_proxy_no_signal_total{reason="unanswered:timeout"} 0` + "\n",
+		`typryx_proxy_no_signal_total{reason="unanswered:backend_error"} 0` + "\n",
+		`typryx_proxy_no_signal_total{reason="skipped:arguments_truncated"} 0` + "\n",
+		`typryx_proxy_no_signal_total{reason="skipped:arguments_over_cap"} 0` + "\n",
+		`typryx_proxy_upstream_failures_total{reason="upstream_timeout"} 0` + "\n",
+		`typryx_proxy_upstream_failures_total{reason="upstream_unreachable"} 0` + "\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in\n%s", want, got)
+		}
+	}
+}
