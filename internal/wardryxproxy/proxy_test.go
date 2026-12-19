@@ -1679,9 +1679,11 @@ func TestALargeBodyWithAToolCallKeyInAnotherCaseFollowsTheOverCapRule(t *testing
 // wardryx would act on, not what a case-sensitive map lookup sees.
 
 type wardryxDecide struct {
-	Signals  []json.RawMessage `json:"signals"`
-	ToolCall json.RawMessage   `json:"tool_call"`
-	RunID    string            `json:"run_id"`
+	AgentID   string            `json:"agent_id"`
+	ToolNames []string          `json:"tool_names"`
+	Signals   []json.RawMessage `json:"signals"`
+	ToolCall  json.RawMessage   `json:"tool_call"`
+	RunID     string            `json:"run_id"`
 }
 
 func wardryxView(t *testing.T, body []byte) wardryxDecide {
@@ -1788,6 +1790,9 @@ func TestKeysInAnyLetterCaseNeverLoseWhatWardryxWouldRead(t *testing.T) {
 			if !bytes.Equal(before.Signals[i], after.Signals[i]) {
 				t.Fatalf("seed %d: signal %d changed", seed, i)
 			}
+		}
+		if after.AgentID != before.AgentID || strings.Join(after.ToolNames, ",") != strings.Join(before.ToolNames, ",") {
+			t.Fatalf("seed %d: agent_id %q -> %q, tool_names %v -> %v", seed, before.AgentID, after.AgentID, before.ToolNames, after.ToolNames)
 		}
 		if after.RunID != before.RunID || len(after.ToolCall) == 0 {
 			t.Fatalf("seed %d: run_id %q -> %q, tool_call %s", seed, before.RunID, after.RunID, after.ToolCall)
