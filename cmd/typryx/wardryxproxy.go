@@ -157,6 +157,9 @@ func buildProxyRuntime(pc *proxyConfig, log *slog.Logger) (*runtime, error) {
 		Addr:              pc.addr,
 		Handler:           p,
 		ReadHeaderTimeout: 10 * time.Second,
+		// The whole request, body included: a decide body is at most a few MiB, so a
+		// caller that stalls on it is cut after a minute and not held for ever.
+		ReadTimeout: time.Minute,
 	}
 	log.Info("typryx wardryx-proxy listening",
 		"version", version, "addr", pc.addr, "upstream_host", pc.upstream.Host,

@@ -1600,3 +1600,57 @@ func TestTheMetricsExportEveryKnownReasonAtZero(t *testing.T) {
 		}
 	}
 }
+
+// --- the tool_call key in another letter case (typryx#55) ---
+//
+// wardryx reads the key without regard to case, so a body whose key is
+// TOOL_CALL is a tool call to it. The proxy must treat it as one too, or the
+// call reaches wardryx with no signal and no count.
+
+func TestAToolCallKeyInAnotherLetterCaseIsSignedToo(t *testing.T) {
+	b := destructive()
+	r := newRig(t, rigOpts{back: b})
+	body := bytes.Replace(decideBody(toolCall(`{"key":"`+argMarker+`"}`)), []byte(`"tool_call"`), []byte(`"TOOL_CALL"`), 1)
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	var out map[string]json.RawMessage
+	if err := json.Unmarshal(r.up.last(t).Body, &out); err != nil {
+		t.Fatalf("wardryx was sent something that is not JSON: %v", err)
+	}
+	var sigs []map[string]any
+	if err := json.Unmarshal(out["signals"], &sigs); err != nil || len(sigs) != 1 {
+		t.Fatalf("signals = %s, want exactly one added to a TOOL_CALL body", out["signals"])
+	}
+	if st := r.p.Stats(); st.Decisions != 1 || st.Signalled != 1 {
+		t.Fatalf("stats %+v, want one decision, signalled", st)
+	}
+}
+
+func TestTwoToolCallKeysDifferingInCaseAreNotSignedAndAreCounted(t *testing.T) {
+	b := destructive()
+	r := newRig(t, rigOpts{back: b})
+	body := decideBody(toolCall(`{}`) + `,"Tool_Call":{"name":"s3.list_buckets","arguments":{}}`)
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	if len(b.Asked) != 0 {
+		t.Fatalf("typryx was asked %d time(s) about a body whose tool call is ambiguous", len(b.Asked))
+	}
+	st := r.p.Stats()
+	if st.Decisions != 1 || st.NoSignal[wardryxproxy.ReasonNotSigned+":ambiguous_tool_call"] != 1 {
+		t.Fatalf("stats %+v, want one decision counted as not_signed:ambiguous_tool_call", st)
+	}
+}
+
+func TestALargeBodyWithAToolCallKeyInAnotherCaseFollowsTheOverCapRule(t *testing.T) {
+	b := destructive()
+	r := newRig(t, rigOpts{back: b})
+	body := bytes.Replace(decideBody(toolCall(argsOfSize(12<<20))), []byte(`"tool_call"`), []byte(`"Tool_Call"`), 1)
+	req := httptest.NewRequest("POST", "/v1/decide", bytes.NewReader(body))
+	req.Header.Set("Authorization", bearerMarker)
+	rec := httptest.NewRecorder()
+	r.p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status %d, want the answer wardryx's stand-in gives a call sent without its arguments", rec.Code)
+	}
+	if st := r.p.Stats(); st.NoSignal[wardryxproxy.ReasonArgumentsOverCap] != 1 || len(b.Asked) != 0 {
+		t.Fatalf("stats %+v", st)
+	}
+}

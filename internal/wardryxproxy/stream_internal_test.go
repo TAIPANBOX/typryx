@@ -299,3 +299,16 @@ func TestTheScannerRefusesABodyCutOffAtAnyByte(t *testing.T) {
 		}
 	}
 }
+
+// The scanner finds the tool call under a key that differs from "tool_call"
+// only in letter case, as wardryx reads it (typryx#55).
+func TestTheScannerFindsAToolCallKeyInAnotherLetterCase(t *testing.T) {
+	body := []byte(`{"agent_id":"a","Tool_CALL":{"name":"n","arguments":{"k":1}}}`)
+	got, err := scanDecide(bytes.NewReader(body), 1<<20, 1<<20, testArgsCap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.SawArgs || string(got.Args) != `{"k":1}` {
+		t.Fatalf("SawArgs %v args %q, want the arguments of the Tool_CALL object", got.SawArgs, got.Args)
+	}
+}
