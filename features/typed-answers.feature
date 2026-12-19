@@ -825,3 +825,43 @@ Feature: Typed answers, as an option a customer adds to the stack
     Given the built binary started with a metrics address and a decide request signed through it
     When the metrics address is read
     Then it counts one decision, one signalled and one ask, and shows no credential and no argument
+
+  # wardryx reads the members of a decide body in any letter case, and of two
+  # that differ only in case it keeps the last. The proxy has to find the same
+  # member wardryx will act on, or a caller's own signals are lost under the one
+  # the proxy appends.
+
+  # @test:TestASignalsKeyInAnotherLetterCaseKeepsTheCallersOwnSignals
+  Scenario: A caller's own signals under SIGNALS are kept when typryx's is appended
+    Given a decide request whose signals member is spelled in another letter case
+    When typryx answers in time
+    Then wardryx reads the caller's own signals followed by typryx's, not typryx's alone
+
+  # @test:TestTwoSignalsKeysDifferingInCaseAreNotSignedAndGoOnUntouched
+  Scenario: Two signals members that differ only in case get no signal
+    Given a decide request with signals and SIGNALS side by side
+    When it passes through the proxy
+    Then typryx is not asked, the body goes on untouched, and the decision is counted as not_signed:ambiguous_signals
+
+  # @test:TestKeysInAnyLetterCaseNeverLoseWhatWardryxWouldRead
+  Scenario: Member names in any letter case never change what wardryx reads
+    Given decide bodies whose member names are flipped to random letter case, 300 seeds
+    When each passes through the proxy
+    Then wardryx reads the same run id and the same signals as before, plus typryx's one at the end
+
+  # A router write the backend classes reversible_change is signalled as that.
+  # Holding it is the policy's job: wardryx's floor holds every tool call nothing
+  # grants, and the README recipe for agents that manage network devices writes
+  # that floor with reads granted and reversible_change held.
+
+  # @test:TestARouterChangeClassedReversibleIsSignalledAsTheBackendAnsweredIt
+  Scenario: A firewall opening classed reversible is signalled as the backend answered it
+    Given a backend that classes a firewall opening and a network restart as reversible_change at 0.95, however the call is phrased
+    When each passes through the proxy
+    Then wardryx receives one signal, reversible_change at 0.95, and the proxy never rewrites the class
+
+  # @test:TestTheNetworkDeviceRecipeUsesOnlyKeysWardryxLoads
+  Scenario: The network-device policy recipe is one wardryx can load
+    Given the README's recipe for agents that manage network devices
+    When its keys are checked against wardryx's own policy fields on main
+    Then every key is one wardryx reads, and a recipe that is gone measures nothing and fails
