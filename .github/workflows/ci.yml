@@ -73,6 +73,10 @@ jobs:
         run: ./scripts/request-shape.sh
       - name: the proxy's limits match wardryx's and tokenfuse's own
         run: ./scripts/caps-match.sh
+      - name: policy recipe keys match wardryx
+        run: ./scripts/policy-recipe.sh
+      - name: proxy mutants are killed
+        run: ./scripts/proxy-mutants.sh
       - name: the gates have teeth
         run: ./scripts/gates-have-teeth.sh
 

@@ -522,6 +522,13 @@ func (p *Proxy) rewrite(ctx context.Context, agent string, body []byte, argsDrop
 	if len(args) == 0 || bytes.Equal(args, []byte("null")) {
 		args = []byte("{}")
 	}
+	// wardryx reads "signals" in any letter case, and of two members that
+	// differ only in case it keeps the last. The signal is appended to the one
+	// member wardryx reads, so a caller's own signals are never dropped; with
+	// two of them, which list wardryx would read is not something to guess.
+	if _, ambiguous := canonicalKey(obj, "signals"); ambiguous {
+		return notSigned("ambiguous_signals")
+	}
 	var existing []json.RawMessage
 	if s := bytes.TrimSpace(obj["signals"]); len(s) > 0 && !bytes.Equal(s, []byte("null")) {
 		if json.Unmarshal(s, &existing) != nil {
@@ -542,7 +549,7 @@ func (p *Proxy) rewrite(ctx context.Context, agent string, body []byte, argsDrop
 	}
 	runID := ""
 	var rid string
-	if json.Unmarshal(obj["run_id"], &rid) == nil && door.ValidRunID(rid) {
+	if _, ambiguous := canonicalKey(obj, "run_id"); !ambiguous && json.Unmarshal(obj["run_id"], &rid) == nil && door.ValidRunID(rid) {
 		runID = rid
 	}
 
@@ -617,9 +624,19 @@ func (p *Proxy) record(outcome string) {
 // "tool_call" in obj; two or more that differ only in case are ambiguous and
 // left alone.
 func canonicalCall(obj map[string]json.RawMessage) (present, ambiguous bool) {
+	return canonicalKey(obj, "tool_call")
+}
+
+// canonicalKey is canonicalCall for any top-level member wardryx reads: a
+// single member whose name is key in another letter case is renamed to key in
+// obj, and two or more that differ only in case are ambiguous and left alone.
+// Every member the proxy reads or writes goes through it, so the member the
+// proxy reads is the member wardryx reads, and a member the proxy writes never
+// sits beside one in another case that wardryx would read instead.
+func canonicalKey(obj map[string]json.RawMessage, key string) (present, ambiguous bool) {
 	var keys []string
 	for k := range obj {
-		if strings.EqualFold(k, "tool_call") {
+		if strings.EqualFold(k, key) {
 			keys = append(keys, k)
 		}
 	}
@@ -627,8 +644,8 @@ func canonicalCall(obj map[string]json.RawMessage) (present, ambiguous bool) {
 	case 0:
 		return false, false
 	case 1:
-		if keys[0] != "tool_call" {
-			obj["tool_call"] = obj[keys[0]]
+		if keys[0] != key {
+			obj[key] = obj[keys[0]]
 			delete(obj, keys[0])
 		}
 		return true, false
