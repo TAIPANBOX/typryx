@@ -1269,8 +1269,8 @@ both and fails if either stated number drifts. `go test ./... -race` covers ever
 what it actually does; CI's `image` job builds the Dockerfile on every push and pull
 request, pushing nowhere.
 
-Coverage in CI, the current figure: **94.0% of statements** on main, measured 2026-12-10 by
-`go test -race -coverprofile` in the `gate` job (typryx#49). `.coverage-floor` holds 92.8, a
+Coverage in CI, the current figure: **94.1% of statements** on main, measured 2026-12-19 by
+`go test -race -coverprofile` in the `gate` job (CI run 50492710542 at fae0ec7). `.coverage-floor` holds 92.8, a
 ratchet that only rises, with 90 as the stated target. The three paragraphs below are the
 older manual measurements of 2026-09-25 and 2026-09-30, kept as history.
 
