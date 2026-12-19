@@ -855,6 +855,12 @@ Feature: Typed answers, as an option a customer adds to the stack
     When it passes through the proxy
     Then wardryx receives the body byte for byte and typryx is not asked
 
+  # @test:TestAnAmbiguousBodyWithNoNamedToolCallIsNotCountedAsADecision
+  Scenario: An ambiguous body whose tool call has no name is not a decision
+    Given a body with two members equal in letter case, or data after it, whose tool call is null or has a blank name
+    When it passes through the proxy
+    Then it goes on untouched and the decision count does not move
+
   # @test:TestADecideBodyWithSomethingAfterItGoesOnUntouchedAndIsCounted
   Scenario: A decide body with something after it gets no signal
     Given a decide object followed by more JSON, which wardryx ignores
@@ -866,6 +872,12 @@ Feature: Typed answers, as an option a customer adds to the stack
     Given a body scanned as it arrives, with signals and SIGNALS side by side
     When it reaches the proxy
     Then it is refused with a 413 and never forwarded
+
+  # @test:TestNamesFoldExactlyAsEncodingJSONFoldsThem
+  Scenario: The proxy folds member names exactly as wardryx's decoder does
+    Given member names spelled with a dotted capital I, a long s, a Kelvin sign, or twice in one spelling
+    When each body passes through the proxy
+    Then a name encoding/json reads as another field is signed beside it, and one it reads as the same field leaves the body untouched
 
   # @test:TestKeysInAnyLetterCaseNeverLoseWhatWardryxWouldRead
   Scenario: Member names in any letter case never change what wardryx reads

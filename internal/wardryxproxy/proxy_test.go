@@ -1948,3 +1948,55 @@ func TestALargeBodyWithTwoMembersEqualInLetterCaseIsRefused(t *testing.T) {
 		t.Fatalf("wardryx saw %d requests, want none", n)
 	}
 }
+
+// TestNamesFoldExactlyAsEncodingJSONFoldsThem pins the proxy's fold to the one
+// wardryx's decoder uses: encoding/json maps a name to a field through the
+// least rune of each rune's simple-folding orbit. A dotted capital I has no
+// simple fold, so "sİgnals" is another member to both, and the body is signed;
+// a long s and a Kelvin sign fold to s and k, so beside their ASCII spelling
+// they are one field twice, and the body goes on untouched.
+func TestNamesFoldExactlyAsEncodingJSONFoldsThem(t *testing.T) {
+	for _, c := range []struct {
+		pair    string
+		ambig   bool
+		comment string
+	}{
+		{`,"signals":[` + callerSignal + `],"sİgnals":[]`, false, "dotted capital I"},
+		{`,"signals":[],"ſignals":[` + callerSignal + `]`, true, "long s"},
+		{`,"tool_names":["a"],"tool_names":["b"],"TOOL_NAMES":[]`, true, "same spelling and upper case"},
+		{`,"signals":[],"` + "\u212a" + `ey":1,"key":2`, true, "Kelvin sign"},
+	} {
+		t.Run(c.comment, func(t *testing.T) {
+			b := destructive()
+			r := newRig(t, rigOpts{back: b})
+			body := decideBody(toolCall(`{}`) + c.pair)
+			r.do(t, "POST", "/v1/decide", decideHdr, body)
+			untouched := bytes.Equal(r.up.last(t).Body, body)
+			if untouched != c.ambig || (len(b.Asked) == 0) != c.ambig {
+				t.Fatalf("untouched %v, asked %d, want ambiguous=%v", untouched, len(b.Asked), c.ambig)
+			}
+			if !c.ambig {
+				got := wardryxView(t, r.up.last(t).Body)
+				if len(got.Signals) != 2 || !strings.Contains(string(got.Signals[0]), "caller.own") {
+					t.Fatalf("wardryx reads %s, want the caller's signal and typryx's", got.Signals)
+				}
+			}
+		})
+	}
+}
+
+func TestAnAmbiguousBodyWithNoNamedToolCallIsNotCountedAsADecision(t *testing.T) {
+	r := newRig(t, rigOpts{back: destructive()})
+	for _, body := range [][]byte{
+		[]byte(`{"tool_call":null,"x":1,"X":2}`),
+		[]byte(`{"tool_call":{"name":" "}} 1`),
+	} {
+		r.do(t, "POST", "/v1/decide", decideHdr, body)
+		if got := r.up.last(t).Body; !bytes.Equal(got, body) {
+			t.Fatalf("the body changed on its way to wardryx:\n%s", got)
+		}
+	}
+	if st := r.p.Stats(); st.Decisions != 0 {
+		t.Fatalf("stats %+v, want no decision for bodies whose tool call has no name", st)
+	}
+}

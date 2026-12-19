@@ -676,8 +676,10 @@ in the plan.
     as tokens: two member names equal under `strings.EqualFold` (the same
     spelling included), at the top level or inside the tool call, or anything
     after the JSON object, and it goes on byte for byte, unasked, counted as
-    `not_signed:ambiguous_member` or `not_signed:trailing_data`; a body of that
-    kind scanned as it arrives is refused with a 413. *(test:
+    `not_signed:ambiguous_member` or `not_signed:trailing_data` when one of its
+    tool calls has a name; a body of that kind scanned as it arrives is
+    refused with a 413, except for two `arguments` in its tool call, where the
+    scanner keeps the last, as wardryx does. *(test:
     `TestAToolCallKeyInAnotherLetterCaseIsSignedToo`,
     `TestASignalsKeyInAnotherLetterCaseKeepsTheCallersOwnSignals` (red first:
     wardryx read typryx's signal alone),
@@ -689,7 +691,7 @@ in the plan.
     `TestADecideBodyWithSomethingAfterItGoesOnUntouchedAndIsCounted`,
     `TestALargeBodyWithTwoMembersEqualInLetterCaseIsRefused`,
     `TestKeysInAnyLetterCaseNeverLoseWhatWardryxWouldRead` (300 seeds) in
-    `internal/wardryxproxy`; gate: `scripts/proxy-mutants.sh`, M55-1 to M55-8)*
+    `internal/wardryxproxy`; gate: `scripts/proxy-mutants.sh`, M55-1 to M55-9)*
 
 41. **A call whose arguments were truncated is never asked about, and the
     proxy keeps no credential and no argument.** A tool call marked

@@ -13,7 +13,7 @@ and recorded.
 ![Go 1.27](https://img.shields.io/badge/Go-1.27-4493f8)
 ![one direct dependency](https://img.shields.io/badge/direct%20dependency-one-2dd4bf)
 ![license Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-9aa7b8)
-![tests](https://img.shields.io/badge/tests-1241-brightgreen)
+![tests](https://img.shields.io/badge/tests-1247-brightgreen)
 
 </div>
 
@@ -395,7 +395,8 @@ appends its signal to the list wardryx reads. A body with two member names equal
 case (at the top level or inside the tool call), or with anything after its JSON object, is one
 the proxy cannot change without changing what wardryx reads: it goes on untouched, with no
 signal, counted as `not_signed:ambiguous_member` or `not_signed:trailing_data`. Such a body
-large enough to be scanned as it arrives is refused with a 413.
+large enough to be scanned as it arrives is refused with a 413, with one exception: two
+`arguments` members in its tool call, of which the scanner keeps the last, as wardryx does.
 
 `TYPRYX_PROXY_METRICS_ADDR` (unset, off) names a second address where the proxy serves its
 counters in the Prometheus text format at `/metrics`: `typryx_proxy_decisions_total`,
@@ -1261,7 +1262,7 @@ govulncheck ./...
 
 `gosec` and `govulncheck` also run in CI's `security` job; CLAUDE.md asks for them before every push.
 
-555 tests. That is the number of `func Test` functions in the suite. The badge's 1241
+557 tests. That is the number of `func Test` functions in the suite. The badge's 1247
 counts every `=== RUN` line, subtests included, and `scripts/readme-numbers.sh` measures
 both and fails if either stated number drifts. `go test ./... -race` covers every package;
 `internal/manifest` builds and starts the real binary to prove `components.json` against

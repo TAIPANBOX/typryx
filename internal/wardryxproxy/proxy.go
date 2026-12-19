@@ -398,7 +398,7 @@ func (p *Proxy) signLarge(r *http.Request, agent string, head []byte) int {
 	if unreadable(res.Body, false) != "" {
 		return http.StatusRequestEntityTooLarge
 	}
-	if present, ambiguous := canonicalCall(obj); !present || ambiguous || !namedCall(obj["tool_call"]) {
+	if present, _ := canonicalCall(obj); !present || !namedCall(obj["tool_call"]) {
 		return http.StatusRequestEntityTooLarge
 	}
 	body := res.Body
@@ -468,8 +468,12 @@ func (p *Proxy) rewrite(ctx context.Context, agent string, body []byte, argsDrop
 	// From here the body is a decision. A body the proxy cannot read exactly
 	// as wardryx reads it goes on untouched, before anything re-encodes it.
 	if reason := unreadable(first, trailing); reason != "" {
-		p.noSignalFor(reason)
-		p.record(reason)
+		// Counted as a decision only when one of its tool calls has a name,
+		// the test every other decision passes (invariant 45).
+		if anyNamedCall(first) {
+			p.noSignalFor(reason)
+			p.record(reason)
+		}
 		return nil, false
 	}
 	canonicalCall(obj)
@@ -714,6 +718,27 @@ func unreadable(obj []byte, trailing bool) string {
 		}
 	}
 	return ""
+}
+
+// anyNamedCall says a member of obj whose name is tool_call in any letter case
+// holds a name member, in any letter case, that is text and not blank. Every
+// such member counts, not only the last: wardryx merges two tool call objects,
+// and a later null does not clear an earlier name.
+func anyNamedCall(obj []byte) bool {
+	top, _ := memberNames(obj)
+	for _, m := range top {
+		if !strings.EqualFold(m.name, "tool_call") {
+			continue
+		}
+		inner, _ := memberNames(m.value)
+		for _, f := range inner {
+			var name string
+			if strings.EqualFold(f.name, "name") && json.Unmarshal(f.value, &name) == nil && strings.TrimSpace(name) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // member is one name and its raw value, in the order a JSON object holds them.
