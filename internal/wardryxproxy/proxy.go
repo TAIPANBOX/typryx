@@ -377,7 +377,10 @@ func (p *Proxy) signLarge(r *http.Request, agent string, head []byte) int {
 	}
 	// Only a named tool call carrying arguments is one the rule applies to.
 	var obj map[string]json.RawMessage
-	if !res.SawArgs || json.Unmarshal(res.Body, &obj) != nil || !namedCall(obj["tool_call"]) {
+	if !res.SawArgs || json.Unmarshal(res.Body, &obj) != nil {
+		return http.StatusRequestEntityTooLarge
+	}
+	if present, ambiguous := canonicalCall(obj); !present || ambiguous || !namedCall(obj["tool_call"]) {
 		return http.StatusRequestEntityTooLarge
 	}
 	body := res.Body
@@ -440,10 +443,19 @@ func (p *Proxy) rewrite(ctx context.Context, agent string, body []byte, argsDrop
 	if json.Unmarshal(body, &obj) != nil || obj == nil {
 		return nil, false
 	}
-	rawCall, present := obj["tool_call"]
+	present, ambiguous := canonicalCall(obj)
 	if !present {
 		return nil, false
 	}
+	if ambiguous {
+		// Two members that differ only in case: which one wardryx reads is not
+		// something to guess, so no signal is added, and the decision is counted.
+		reason := ReasonNotSigned + ":ambiguous_tool_call"
+		p.noSignalFor(reason)
+		p.record(reason)
+		return nil, false
+	}
+	rawCall := obj["tool_call"]
 	var tc toolCall
 	if json.Unmarshal(rawCall, &tc) != nil {
 		return nil, false
@@ -597,6 +609,31 @@ func (p *Proxy) record(outcome string) {
 		p.noSignal[outcome]++
 	}
 	p.mu.Unlock()
+}
+
+// canonicalCall finds the top-level member that is the tool call. wardryx reads
+// member names without regard to case, so TOOL_CALL is a tool call to it, and
+// must be one here. A single member under another case is renamed to
+// "tool_call" in obj; two or more that differ only in case are ambiguous and
+// left alone.
+func canonicalCall(obj map[string]json.RawMessage) (present, ambiguous bool) {
+	var keys []string
+	for k := range obj {
+		if strings.EqualFold(k, "tool_call") {
+			keys = append(keys, k)
+		}
+	}
+	switch len(keys) {
+	case 0:
+		return false, false
+	case 1:
+		if keys[0] != "tool_call" {
+			obj["tool_call"] = obj[keys[0]]
+			delete(obj, keys[0])
+		}
+		return true, false
+	}
+	return true, true
 }
 
 // withCall sets obj's tool_call to rawCall with its arguments replaced: by

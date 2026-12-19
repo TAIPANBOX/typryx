@@ -210,3 +210,20 @@ func TestTheProxyReadsItsOwnAddressNotTheServices(t *testing.T) {
 		t.Fatalf("the proxy bound %s, want its own default", pc.addr)
 	}
 }
+
+// A caller that opens a request and never finishes its body must not hold a
+// connection for ever: the proxy's server bounds the whole read (typryx#55).
+func TestTheProxyServerBoundsTheWholeRequestRead(t *testing.T) {
+	proxyEnv(t, nil)
+	pc, err := loadProxyConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := buildProxyRuntime(pc, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.server.ReadTimeout <= 0 || rt.server.ReadTimeout > 2*time.Minute {
+		t.Fatalf("ReadTimeout = %v, want a bound of at most two minutes", rt.server.ReadTimeout)
+	}
+}
