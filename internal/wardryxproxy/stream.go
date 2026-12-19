@@ -436,8 +436,9 @@ func (s *scanner) object(w sink, lv level) error {
 				return err
 			}
 		case lv == levelTop && strings.EqualFold(name, "tool_call"):
-			// A later tool_call replaces an earlier one whatever its value, as
-			// it does in the map the small-body path decodes.
+			// A later tool_call replaces an earlier one whatever its value. The
+			// scanner's output is checked for two such members afterwards
+			// (unreadable, in signLarge), and a body that has them is a 413.
 			s.sawArgs = false
 			s.args.b.Reset()
 			if err := w.WriteByte(':'); err != nil {

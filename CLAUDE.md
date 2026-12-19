@@ -52,6 +52,8 @@ go build ./...
 ./scripts/templates-load.sh
 ./scripts/request-shape.sh
 ./scripts/caps-match.sh        # reads wardryx and tokenfuse main over HTTPS
+./scripts/policy-recipe.sh     # reads wardryx main over HTTPS
+./scripts/proxy-mutants.sh     # named mutants of the proxy's decision path
 ./scripts/gates-have-teeth.sh   # needs a clean tree, run it after committing
 gosec -quiet ./...              # v2.29.0, as CI; silent when clean
 govulncheck ./...               # v1.7.0, as CI
@@ -665,6 +667,31 @@ in the plan.
     seeds), `TestWardryxBeingDownIsA502NotAnAnswer`,
     `TestARedirectIsPassedOnAndNothingElseIsDialled` in
     `internal/wardryxproxy`; mutants named in the PR, each caught)*
+    Every member the proxy reads or writes (`tool_call`, `signals`, `run_id`)
+    is found in any letter case, as wardryx's encoding/json decoder finds it,
+    and renamed to its own spelling before the body is re-encoded, so the
+    signal is appended to the list wardryx reads. The proxy re-encodes through
+    a map that sorts its keys while wardryx keeps the last of two members that
+    match one field, so before anything re-encodes a decision, the body is read
+    as tokens: two member names equal under `strings.EqualFold` (the same
+    spelling included), at the top level or inside the tool call, or anything
+    after the JSON object, and it goes on byte for byte, unasked, counted as
+    `not_signed:ambiguous_member` or `not_signed:trailing_data` when one of its
+    tool calls has a name; a body of that kind scanned as it arrives is
+    refused with a 413, except for two `arguments` in its tool call, where the
+    scanner keeps the last, as wardryx does. *(test:
+    `TestAToolCallKeyInAnotherLetterCaseIsSignedToo`,
+    `TestASignalsKeyInAnotherLetterCaseKeepsTheCallersOwnSignals` (red first:
+    wardryx read typryx's signal alone),
+    `TestASignalsKeyInAnotherLetterCaseAtTheCapIsNotSignedPastIt`,
+    `TestTwoSignalsKeysDifferingInCaseAreNotSignedAndGoOnUntouched`,
+    `TestARunIDKeyInAnotherLetterCaseIsTheRunTheAskCarries`,
+    `TestAnyTwoMembersEqualInLetterCaseGoOnUntouchedOnEveryPath` (seven pairs
+    on four paths), `TestTwoMembersEqualInLetterCaseInsideTheToolCallGoOnUntouched`,
+    `TestADecideBodyWithSomethingAfterItGoesOnUntouchedAndIsCounted`,
+    `TestALargeBodyWithTwoMembersEqualInLetterCaseIsRefused`,
+    `TestKeysInAnyLetterCaseNeverLoseWhatWardryxWouldRead` (300 seeds) in
+    `internal/wardryxproxy`; gate: `scripts/proxy-mutants.sh`, M55-1 to M55-9)*
 
 41. **A call whose arguments were truncated is never asked about, and the
     proxy keeps no credential and no argument.** A tool call marked
@@ -856,6 +883,28 @@ in the plan.
     `TestTheScannerSurvivesHostileBytes` (200 seeds) in `internal/wardryxproxy`;
     gate: `scripts/caps-match.sh`, teeth in `scripts/gates-have-teeth.sh`;
     mutants named in the PR, each caught)*
+
+47. **The proxy signals the backend's own class, and a router change is held
+    by wardryx's policy, never by a rule in typryx.** A firewall opening or a
+    network restart the backend classes `reversible_change` reaches wardryx as
+    `reversible_change` at the backend's probability, however the call is
+    phrased (invariants 1, 9 and 39: no override, no sixth class without a new
+    measurement). The README's recipe for agents that manage network devices
+    writes wardryx's deterministic floor (`when_no_grant: hold`,
+    `require_preview`) with reads granted in a policy of their own and
+    `reversible_change` held, and every key it writes is a field of wardryx's
+    policy on `main` (keys only: the shape is the test's). *(test:
+    `TestARouterChangeClassedReversibleIsSignalledAsTheBackendAnsweredIt`,
+    `TestTheNetworkDeviceRecipeHoldsTheFloorAndGrantsOnlyReads` in
+    `internal/wardryxproxy`; gate: `scripts/policy-recipe.sh`, teeth in
+    `scripts/gates-have-teeth.sh`; `scripts/proxy-mutants.sh` M22-1)*
+
+@decided 2026-12-19: typryx#22 is closed by policy, not by pattern rules in
+typryx. A list of tool and argument patterns is bypassed by rephrasing the same
+change (a shell wrapper, an encoding, another tool's name, a change split over
+several calls) and would read as a guard; wardryx's floor reads the tool's name
+and holds every call nothing grants. A class for security-relevant changes is a
+new question for typryx-evalset to measure first, as separate work.
 
 @decided 2026-09-30: a customer chooses one of three data modes for typed
 answers (a hosted Jev, their own model on their own hardware, or off). typryx

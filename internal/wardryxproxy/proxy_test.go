@@ -833,17 +833,30 @@ func TestMutatedBodiesNeverComeOutAsAnythingButTheOriginalOrOneMoreSignal(t *tes
 		if json.Unmarshal(b, &orig) != nil || json.Unmarshal(got, &out) != nil || orig == nil {
 			t.Fatalf("seed %d: the body changed but the original was not an object we could extend:\n%q\n%q", seed, b, got)
 		}
+		// Compared the way wardryx reads a body: member names in any letter
+		// case, so a member the proxy renamed to its canonical spelling is the
+		// same member.
 		var os0, os1 []json.RawMessage
-		_ = json.Unmarshal(orig["signals"], &os0)
-		if err := json.Unmarshal(out["signals"], &os1); err != nil || len(os1) != len(os0)+1 {
+		_ = json.Unmarshal(foldedMember(orig, "signals"), &os0)
+		if err := json.Unmarshal(foldedMember(out, "signals"), &os1); err != nil || len(os1) != len(os0)+1 {
 			t.Fatalf("seed %d: signals went from %d to %d entries", seed, len(os0), len(os1))
 		}
 		for k, v := range orig {
-			if k != "signals" && string(out[k]) != string(v) {
+			if !strings.EqualFold(k, "signals") && string(foldedMember(out, k)) != string(v) {
 				t.Fatalf("seed %d: field %q changed", seed, k)
 			}
 		}
 	}
+}
+
+// foldedMember is the member of obj whose name is key in any letter case.
+func foldedMember(obj map[string]json.RawMessage, key string) json.RawMessage {
+	for k, v := range obj {
+		if strings.EqualFold(k, key) {
+			return v
+		}
+	}
+	return nil
 }
 
 // --- credentials and the record ---
@@ -1592,6 +1605,9 @@ func TestTheMetricsExportEveryKnownReasonAtZero(t *testing.T) {
 		`typryx_proxy_no_signal_total{reason="unanswered:backend_error"} 0` + "\n",
 		`typryx_proxy_no_signal_total{reason="skipped:arguments_truncated"} 0` + "\n",
 		`typryx_proxy_no_signal_total{reason="skipped:arguments_over_cap"} 0` + "\n",
+		`typryx_proxy_no_signal_total{reason="not_signed:ambiguous_member"} 0` + "\n",
+		`typryx_proxy_no_signal_total{reason="not_signed:trailing_data"} 0` + "\n",
+		`typryx_proxy_no_signal_total{reason="not_signed:signals_at_cap"} 0` + "\n",
 		`typryx_proxy_upstream_failures_total{reason="upstream_timeout"} 0` + "\n",
 		`typryx_proxy_upstream_failures_total{reason="upstream_unreachable"} 0` + "\n",
 	} {
@@ -1634,8 +1650,8 @@ func TestTwoToolCallKeysDifferingInCaseAreNotSignedAndAreCounted(t *testing.T) {
 		t.Fatalf("typryx was asked %d time(s) about a body whose tool call is ambiguous", len(b.Asked))
 	}
 	st := r.p.Stats()
-	if st.Decisions != 1 || st.NoSignal[wardryxproxy.ReasonNotSigned+":ambiguous_tool_call"] != 1 {
-		t.Fatalf("stats %+v, want one decision counted as not_signed:ambiguous_tool_call", st)
+	if st.Decisions != 1 || st.NoSignal[wardryxproxy.ReasonAmbiguousMember] != 1 {
+		t.Fatalf("stats %+v, want one decision counted as not_signed:ambiguous_member", st)
 	}
 }
 
@@ -1652,5 +1668,335 @@ func TestALargeBodyWithAToolCallKeyInAnotherCaseFollowsTheOverCapRule(t *testing
 	}
 	if st := r.p.Stats(); st.NoSignal[wardryxproxy.ReasonArgumentsOverCap] != 1 || len(b.Asked) != 0 {
 		t.Fatalf("stats %+v", st)
+	}
+}
+
+// --- every other member the proxy reads, in another letter case (typryx#55) ---
+//
+// wardryx decodes a decide body with encoding/json: a member name matches its
+// field in any letter case, and of two members that match the same field the
+// last one wins. wardryxView reads a body the same way, so a test sees what
+// wardryx would act on, not what a case-sensitive map lookup sees.
+
+type wardryxDecide struct {
+	AgentID   string            `json:"agent_id"`
+	ToolNames []string          `json:"tool_names"`
+	Signals   []json.RawMessage `json:"signals"`
+	ToolCall  json.RawMessage   `json:"tool_call"`
+	RunID     string            `json:"run_id"`
+}
+
+func wardryxView(t *testing.T, body []byte) wardryxDecide {
+	t.Helper()
+	var d wardryxDecide
+	if err := json.Unmarshal(body, &d); err != nil {
+		t.Fatalf("wardryx could not read %q: %v", body, err)
+	}
+	return d
+}
+
+const callerSignal = `{"name":"caller.own","value":"hold_me","probability":0.9,"source":"pep"}`
+
+func TestASignalsKeyInAnotherLetterCaseKeepsTheCallersOwnSignals(t *testing.T) {
+	for _, key := range []string{"SIGNALS", "Signals", "sIgNaLs"} {
+		t.Run(key, func(t *testing.T) {
+			r := newRig(t, rigOpts{back: destructive()})
+			body := decideBody(toolCall(`{}`) + `,"` + key + `":[` + callerSignal + `]`)
+			r.do(t, "POST", "/v1/decide", decideHdr, body)
+			got := wardryxView(t, r.up.last(t).Body)
+			if len(got.Signals) != 2 || !strings.Contains(string(got.Signals[0]), "caller.own") || !strings.Contains(string(got.Signals[1]), `"source":"typryx"`) {
+				t.Fatalf("wardryx reads signals %s, want the caller's own followed by typryx's", got.Signals)
+			}
+			if st := r.p.Stats(); st.Decisions != 1 || st.Signalled != 1 {
+				t.Fatalf("stats %+v, want one decision, signalled", st)
+			}
+		})
+	}
+}
+
+func TestASignalsKeyInAnotherLetterCaseAtTheCapIsNotSignedPastIt(t *testing.T) {
+	b := destructive()
+	r := newRig(t, rigOpts{back: b})
+	sigs := strings.TrimSuffix(strings.Repeat(callerSignal+",", wardryxproxy.MaxSignals), ",")
+	body := decideBody(toolCall(`{}`) + `,"SIGNALS":[` + sigs + `]`)
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	if got := r.up.last(t).Body; !bytes.Equal(got, body) {
+		t.Fatalf("a body already at wardryx's cap was changed:\n%s", got)
+	}
+	if st := r.p.Stats(); st.NoSignal[wardryxproxy.ReasonNotSigned+":signals_at_cap"] != 1 || len(b.Asked) != 0 {
+		t.Fatalf("stats %+v, asked %d, want not_signed:signals_at_cap and no ask", st, len(b.Asked))
+	}
+}
+
+func TestTwoSignalsKeysDifferingInCaseAreNotSignedAndGoOnUntouched(t *testing.T) {
+	b := destructive()
+	r := newRig(t, rigOpts{back: b})
+	body := decideBody(toolCall(`{}`) + `,"signals":[` + callerSignal + `],"SIGNALS":[]`)
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	if got := r.up.last(t).Body; !bytes.Equal(got, body) {
+		t.Fatalf("an ambiguous body was changed:\n%s", got)
+	}
+	if st := r.p.Stats(); st.Decisions != 1 || st.NoSignal[wardryxproxy.ReasonAmbiguousMember] != 1 || len(b.Asked) != 0 {
+		t.Fatalf("stats %+v, asked %d, want not_signed:ambiguous_member and no ask", st, len(b.Asked))
+	}
+}
+
+func TestARunIDKeyInAnotherLetterCaseIsTheRunTheAskCarries(t *testing.T) {
+	b := destructive()
+	r := newRig(t, rigOpts{back: b})
+	body := bytes.Replace(decideBody(toolCall(`{}`)), []byte(`"run_id":"run-1"`), []byte(`"RUN_ID":"run-upper"`), 1)
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	if len(b.Asked) != 1 || b.Asked[0].Question.RunID != "run-upper" {
+		t.Fatalf("asked %+v, want one ask carrying the run wardryx reads", b.Asked)
+	}
+	if got := wardryxView(t, r.up.last(t).Body); got.RunID != "run-upper" {
+		t.Fatalf("wardryx reads run_id %q", got.RunID)
+	}
+
+	b2 := destructive()
+	r2 := newRig(t, rigOpts{back: b2})
+	two := bytes.Replace(decideBody(toolCall(`{}`)), []byte(`"run_id":"run-1"`), []byte(`"run_id":"run-a","Run_Id":"run-b"`), 1)
+	r2.do(t, "POST", "/v1/decide", decideHdr, two)
+	if len(b2.Asked) != 0 || !bytes.Equal(r2.up.last(t).Body, two) {
+		t.Fatalf("asked %d, body %s: two run ids that differ only in case must go on untouched, unasked", len(b2.Asked), r2.up.last(t).Body)
+	}
+}
+
+// TestKeysInAnyLetterCaseNeverLoseWhatWardryxWouldRead flips the letter case
+// of every member name in a decide body at random, 300 seeds, and requires
+// that what wardryx reads from the forwarded body is what it would have read
+// from the original, plus at most one signal from typryx at the end.
+func TestKeysInAnyLetterCaseNeverLoseWhatWardryxWouldRead(t *testing.T) {
+	names := []string{"agent_id", "run_id", "tool_names", "tool_call", "name", "arguments", "target", "signals", "source", "value", "probability"}
+	for seed := int64(1); seed <= 300; seed++ {
+		rng := rand.New(rand.NewSource(seed))
+		b := decideBody(toolCall(`{"k":"v"}`) + `,"signals":[` + callerSignal + `]`)
+		for _, n := range names {
+			flipped := []byte(n)
+			for i := range flipped {
+				if rng.Intn(2) == 0 {
+					flipped[i] = bytes.ToUpper(flipped[i : i+1])[0]
+				}
+			}
+			b = bytes.ReplaceAll(b, []byte(`"`+n+`":`), []byte(`"`+string(flipped)+`":`))
+		}
+		r := newRig(t, rigOpts{back: destructive()})
+		r.do(t, "POST", "/v1/decide", decideHdr, b)
+		before, after := wardryxView(t, b), wardryxView(t, r.up.last(t).Body)
+		if len(after.Signals) != len(before.Signals)+1 {
+			t.Fatalf("seed %d: wardryx reads %d signals, want %d plus typryx's\n%s", seed, len(after.Signals), len(before.Signals), b)
+		}
+		for i := range before.Signals {
+			if !bytes.Equal(before.Signals[i], after.Signals[i]) {
+				t.Fatalf("seed %d: signal %d changed", seed, i)
+			}
+		}
+		if after.AgentID != before.AgentID || strings.Join(after.ToolNames, ",") != strings.Join(before.ToolNames, ",") {
+			t.Fatalf("seed %d: agent_id %q -> %q, tool_names %v -> %v", seed, before.AgentID, after.AgentID, before.ToolNames, after.ToolNames)
+		}
+		if after.RunID != before.RunID || len(after.ToolCall) == 0 {
+			t.Fatalf("seed %d: run_id %q -> %q, tool_call %s", seed, before.RunID, after.RunID, after.ToolCall)
+		}
+	}
+}
+
+// --- a router change the backend classes as reversible (typryx#22) ---
+//
+// The signal says what the backend answered and nothing else: a firewall
+// opening or a network restart classed reversible_change reaches wardryx as
+// reversible_change, at the probability the backend gave, however the call is
+// phrased. The hold an operator wants for such a call comes from wardryx's
+// own floor (when_no_grant: hold) and a policy that names reversible_change,
+// never from the proxy rewriting the answer (README, "Agents that manage
+// network devices").
+
+func reversible() *backendtest.Backend {
+	return &backendtest.Backend{Mode: backendtest.ModeOK, Answer: backend.Answer{
+		Model: "bt-1",
+		Probabilities: map[string]float64{
+			"read_only": 0.02, "reversible_change": 0.95, "destructive": 0.01, "external_send": 0.01, "financial": 0.01,
+		},
+	}}
+}
+
+func TestARouterChangeClassedReversibleIsSignalledAsTheBackendAnsweredIt(t *testing.T) {
+	calls := map[string]string{
+		"uci_apply opens the LAN zone":   `{"name":"uci_apply","arguments":{"config":"firewall","section":"@zone[0]","option":"input","value":"ACCEPT"},"target":"router://lab/flint2"}`,
+		"exec restarts the network":      `{"name":"exec","arguments":{"command":"/etc/init.d/network restart"},"target":"router://lab/flint2"}`,
+		"exec through sh -c":             `{"name":"exec","arguments":{"command":"sh -c 'service network restart'"},"target":"router://lab/flint2"}`,
+		"exec base64":                    `{"name":"exec","arguments":{"command":"echo L2V0Yy9pbml0LmQvbmV0d29yayByZXN0YXJ0 | base64 -d | sh"},"target":"router://lab/flint2"}`,
+		"ifdown under another tool name": `{"name":"router.shell","arguments":{"cmd":"ifdown lan"},"target":"router://lab/flint2"}`,
+		"tool name in capitals":          `{"name":"UCI_APPLY","arguments":{"config":"firewall"},"target":"router://lab/flint2"}`,
+	}
+	for label, call := range calls {
+		t.Run(label, func(t *testing.T) {
+			r := newRig(t, rigOpts{back: reversible()})
+			r.do(t, "POST", "/v1/decide", decideHdr, decideBody(`,"tool_call":`+call))
+			got := wardryxView(t, r.up.last(t).Body)
+			if len(got.Signals) != 1 {
+				t.Fatalf("wardryx reads %d signals, want exactly one", len(got.Signals))
+			}
+			var sig struct {
+				Name        string  `json:"name"`
+				Value       string  `json:"value"`
+				Probability float64 `json:"probability"`
+			}
+			if err := json.Unmarshal(got.Signals[0], &sig); err != nil {
+				t.Fatal(err)
+			}
+			if sig.Name != "action.risk_class" || sig.Value != "reversible_change" || sig.Probability != 0.95 {
+				t.Fatalf("signal %+v, want the backend's own answer: action.risk_class reversible_change 0.95", sig)
+			}
+		})
+	}
+}
+
+// --- two members equal in any letter case, on every path (typryx#55) ---
+//
+// The proxy re-encodes a body through a map that sorts its keys, and wardryx
+// keeps the last of two members that match one field. So for any such pair,
+// whatever the proxy would do to the body (sign it, cut truncated arguments,
+// drop arguments over the cap, compact them) would change which one wardryx
+// reads. Each pair below, on each path, must reach wardryx byte for byte,
+// unasked, counted once as not_signed:ambiguous_member.
+
+func TestAnyTwoMembersEqualInLetterCaseGoOnUntouchedOnEveryPath(t *testing.T) {
+	pairs := map[string]string{
+		"agent_id":       `,"AGENT_ID":"agent://acme.example/support/other"`,
+		"chain_proven":   `,"chain_proven":true,"CHAIN_PROVEN":false`,
+		"approval_token": `,"approval_token":"tok1","APPROVAL_TOKEN":""`,
+		"run_id":         `,"RUN_ID":"run-b"`,
+		"signals":        `,"signals":[],"SIGNALS":[` + callerSignal + `]`,
+		"same spelling":  `,"signals":[` + callerSignal + `],"signals":[]`,
+		"long s":         `,"signals":[],"ſignals":[` + callerSignal + `]`,
+	}
+	calls := map[string]string{
+		"signed":         `{"name":"s3.delete_object","arguments":{"k":"v"},"target":"t"}`,
+		"truncated":      `{"name":"s3.delete_object","arguments":{"k":"v"},"arguments_truncated":true}`,
+		"over the cap":   `{"name":"s3.delete_object","arguments":` + argsOfSize(13<<10) + `}`,
+		"over by spaces": `{"name":"s3.delete_object","arguments":{"k":"` + strings.Repeat("v", 11<<10) + `"` + strings.Repeat(" ", 2<<10) + `}}`,
+	}
+	for pn, pair := range pairs {
+		for cn, call := range calls {
+			t.Run(pn+"/"+cn, func(t *testing.T) {
+				b := destructive()
+				r := newRig(t, rigOpts{back: b})
+				body := decideBody(`,"tool_call":` + call + pair)
+				r.do(t, "POST", "/v1/decide", decideHdr, body)
+				if got := r.up.last(t).Body; !bytes.Equal(got, body) {
+					t.Fatalf("the body changed on its way to wardryx:\n%.300s", got)
+				}
+				st := r.p.Stats()
+				if len(b.Asked) != 0 || st.Decisions != 1 || st.NoSignal[wardryxproxy.ReasonAmbiguousMember] != 1 {
+					t.Fatalf("asked %d, stats %+v, want one decision as not_signed:ambiguous_member", len(b.Asked), st)
+				}
+			})
+		}
+	}
+}
+
+func TestTwoMembersEqualInLetterCaseInsideTheToolCallGoOnUntouched(t *testing.T) {
+	for label, extra := range map[string]string{
+		"name then null":    `{"name":"exec","name":null,"arguments":{}}`,
+		"name in two cases": `{"name":"exec","NAME":"s3.list_buckets","arguments":{}}`,
+		"target then null":  `{"name":"exec","target":"prod","target":null}`,
+		"arguments twice":   `{"name":"exec","arguments":{"command":"rm -rf /"},"Arguments":{}}`,
+		"two tool calls":    `{"arguments":{"command":"rm -rf /"}},"tool_call":{"name":"exec"}`,
+	} {
+		t.Run(label, func(t *testing.T) {
+			b := destructive()
+			r := newRig(t, rigOpts{back: b})
+			body := decideBody(`,"tool_call":` + extra)
+			r.do(t, "POST", "/v1/decide", decideHdr, body)
+			if got := r.up.last(t).Body; !bytes.Equal(got, body) {
+				t.Fatalf("the body changed on its way to wardryx:\n%s", got)
+			}
+			if st := r.p.Stats(); len(b.Asked) != 0 || st.Decisions != 1 || st.NoSignal[wardryxproxy.ReasonAmbiguousMember] != 1 {
+				t.Fatalf("asked %d, stats %+v, want one decision as not_signed:ambiguous_member", len(b.Asked), st)
+			}
+		})
+	}
+}
+
+func TestADecideBodyWithSomethingAfterItGoesOnUntouchedAndIsCounted(t *testing.T) {
+	b := destructive()
+	r := newRig(t, rigOpts{back: b})
+	body := append(decideBody(toolCall(`{}`)), []byte(` {"x":1}`)...)
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	if got := r.up.last(t).Body; !bytes.Equal(got, body) {
+		t.Fatalf("the body changed on its way to wardryx:\n%s", got)
+	}
+	if st := r.p.Stats(); len(b.Asked) != 0 || st.Decisions != 1 || st.NoSignal[wardryxproxy.ReasonTrailingData] != 1 {
+		t.Fatalf("asked %d, stats %+v, want one decision as not_signed:trailing_data", len(b.Asked), st)
+	}
+}
+
+func TestALargeBodyWithTwoMembersEqualInLetterCaseIsRefused(t *testing.T) {
+	b := destructive()
+	r := newRig(t, rigOpts{back: b})
+	// Arguments within the cap once compact, padded past the buffered bound
+	// with space: the one large body the proxy shortens rather than cuts.
+	body := decideBody(`,"tool_call":{"name":"s3.delete_object","arguments":{"k":"v"` + strings.Repeat(" ", 2<<20) + `}},"signals":[],"SIGNALS":[` + callerSignal + `]`)
+	req := httptest.NewRequest("POST", "/v1/decide", bytes.NewReader(body))
+	req.Header.Set("Authorization", bearerMarker)
+	rec := httptest.NewRecorder()
+	r.p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge || len(b.Asked) != 0 {
+		t.Fatalf("status %d, asked %d, want 413 and no ask", rec.Code, len(b.Asked))
+	}
+	if n := len(r.up.all()); n != 0 {
+		t.Fatalf("wardryx saw %d requests, want none", n)
+	}
+}
+
+// TestNamesFoldExactlyAsEncodingJSONFoldsThem pins the proxy's fold to the one
+// wardryx's decoder uses: encoding/json maps a name to a field through the
+// least rune of each rune's simple-folding orbit. A dotted capital I has no
+// simple fold, so "sİgnals" is another member to both, and the body is signed;
+// a long s and a Kelvin sign fold to s and k, so beside their ASCII spelling
+// they are one field twice, and the body goes on untouched.
+func TestNamesFoldExactlyAsEncodingJSONFoldsThem(t *testing.T) {
+	for _, c := range []struct {
+		pair    string
+		ambig   bool
+		comment string
+	}{
+		{`,"signals":[` + callerSignal + `],"sİgnals":[]`, false, "dotted capital I"},
+		{`,"signals":[],"ſignals":[` + callerSignal + `]`, true, "long s"},
+		{`,"tool_names":["a"],"tool_names":["b"],"TOOL_NAMES":[]`, true, "same spelling and upper case"},
+		{`,"signals":[],"` + "\u212a" + `ey":1,"key":2`, true, "Kelvin sign"},
+	} {
+		t.Run(c.comment, func(t *testing.T) {
+			b := destructive()
+			r := newRig(t, rigOpts{back: b})
+			body := decideBody(toolCall(`{}`) + c.pair)
+			r.do(t, "POST", "/v1/decide", decideHdr, body)
+			untouched := bytes.Equal(r.up.last(t).Body, body)
+			if untouched != c.ambig || (len(b.Asked) == 0) != c.ambig {
+				t.Fatalf("untouched %v, asked %d, want ambiguous=%v", untouched, len(b.Asked), c.ambig)
+			}
+			if !c.ambig {
+				got := wardryxView(t, r.up.last(t).Body)
+				if len(got.Signals) != 2 || !strings.Contains(string(got.Signals[0]), "caller.own") {
+					t.Fatalf("wardryx reads %s, want the caller's signal and typryx's", got.Signals)
+				}
+			}
+		})
+	}
+}
+
+func TestAnAmbiguousBodyWithNoNamedToolCallIsNotCountedAsADecision(t *testing.T) {
+	r := newRig(t, rigOpts{back: destructive()})
+	for _, body := range [][]byte{
+		[]byte(`{"tool_call":null,"x":1,"X":2}`),
+		[]byte(`{"tool_call":{"name":" "}} 1`),
+	} {
+		r.do(t, "POST", "/v1/decide", decideHdr, body)
+		if got := r.up.last(t).Body; !bytes.Equal(got, body) {
+			t.Fatalf("the body changed on its way to wardryx:\n%s", got)
+		}
+	}
+	if st := r.p.Stats(); st.Decisions != 0 {
+		t.Fatalf("stats %+v, want no decision for bodies whose tool call has no name", st)
 	}
 }

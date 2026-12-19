@@ -336,6 +336,93 @@ fault "caps-match: the same value written another way must not fire" \
   pass caps_proxy
 rm -rf "$caps_dir"
 
+# --- ./scripts/policy-recipe.sh ---------------------------------------------
+# Offline, against a fixture of wardryx's policy fields: the recipe as it is
+# must pass, a recipe key wardryx does not have must fail, a field wardryx
+# dropped must fail, and no source or no recipe must say MEASURED NOTHING.
+recipe_dir="$(mktemp -d)"
+mkdir -p "$recipe_dir/same" "$recipe_dir/dropped" "$recipe_dir/empty"
+for f in name target when_no_grant require_preview grant_tool deny_tool hold_if_signal values min_probability when_absent; do
+  printf '\tX string `yaml:"%s,omitempty"`\n' "$f"
+done >"$recipe_dir/same/policy.go"
+grep -v 'when_no_grant' "$recipe_dir/same/policy.go" >"$recipe_dir/dropped/policy.go"
+recipe_case() { # name, expect (fail|pass|nothing), fixture dir
+  local out rc said=0 ok=0
+  cases=$((cases + 1))
+  if out="$(POLICY_SOURCE_DIR="$3" ./scripts/policy-recipe.sh 2>&1)"; then rc=0; else rc=$?; fi
+  if grep -q 'MEASURED NOTHING' <<<"$out"; then said=1; fi
+  case "$2" in
+  fail) if [ "$rc" -ne 0 ] && [ "$said" -eq 0 ]; then ok=1; fi ;;
+  pass) if [ "$rc" -eq 0 ]; then ok=1; fi ;;
+  nothing) if [ "$rc" -ne 0 ] && [ "$said" -eq 1 ]; then ok=1; fi ;;
+  esac
+  if [ "$ok" -ne 1 ]; then
+    echo "TOOTHLESS: policy-recipe: $1 -> exit $rc, wanted $2" >&2
+    echo "$out" >&2
+    exit 1
+  fi
+  printf "ok  %-56s (%s)\n" "policy-recipe: $1" "$2"
+}
+recipe_case "the recipe and wardryx's fields as they are" pass "$recipe_dir/same"
+recipe_case "wardryx dropped a field the recipe writes" fail "$recipe_dir/dropped"
+recipe_case "no wardryx source at all" nothing "$recipe_dir/empty"
+recipe_same() { POLICY_SOURCE_DIR="$recipe_dir/same" ./scripts/policy-recipe.sh; }
+recipe_nothing() { # fails only when the gate fails saying MEASURED NOTHING
+  local out
+  out="$(POLICY_SOURCE_DIR="$recipe_dir/same" ./scripts/policy-recipe.sh 2>&1)" && return 0
+  grep -q 'MEASURED NOTHING' <<<"$out" && return 1
+  return 0
+}
+fault "policy-recipe: a recipe key wardryx does not have" \
+  README.md '  when_no_grant: hold' '  when_no_grants: hold' \
+  fail recipe_same
+fault "policy-recipe: the recipe's section is gone, MEASURED NOTHING" \
+  README.md '### Agents that manage network devices' '### Network devices' \
+  fail recipe_nothing
+fault "policy-recipe: prose around the recipe reworded must not fire" \
+  README.md 'The floor holds every tool call nothing grants.' 'The floor holds each tool call nothing grants.' \
+  pass recipe_same
+rm -rf "$recipe_dir"
+
+# --- ./scripts/proxy-mutants.sh ---------------------------------------------
+# One mutant is enough to show the script bites. With its killing test intact
+# it is killed; with that test's assertion weakened it SURVIVES and the script
+# fails saying so; with its anchor moved it is STALE and the script fails
+# saying so. Any other failure (a build error, a crash) is the wrong reason.
+mutant_case() { # name, expect (killed|SURVIVED|STALE)
+  local out rc ok=0
+  cases=$((cases + 1))
+  if out="$(MUTANTS=M55-1 ./scripts/proxy-mutants.sh 2>&1)"; then rc=0; else rc=$?; fi
+  case "$2" in
+  killed) if [ "$rc" -eq 0 ] && grep -q '^killed    M55-1 ' <<<"$out"; then ok=1; fi ;;
+  SURVIVED) if [ "$rc" -ne 0 ] && grep -q '^SURVIVED  M55-1 .*(passed)$' <<<"$out"; then ok=1; fi ;;
+  STALE) if [ "$rc" -ne 0 ] && grep -q '^STALE: M55-1 ' <<<"$out"; then ok=1; fi ;;
+  esac
+  git checkout -- . >/dev/null 2>&1
+  if [ "$ok" -ne 1 ]; then
+    echo "TOOTHLESS: proxy-mutants: $1 -> exit $rc, wanted $2" >&2
+    echo "$out" >&2
+    exit 1
+  fi
+  printf "ok  %-56s (%s)\n" "proxy-mutants: $1" "$2"
+}
+plant() { # file from to
+  python3 - "$1" "$2" "$3" <<'PY'
+import io,sys
+p,a,b=sys.argv[1],sys.argv[2],sys.argv[3]
+s=io.open(p,encoding='utf-8').read()
+assert s.count(a)==1, f"anchor x{s.count(a)} in {p}"
+io.open(p,'w',encoding='utf-8').write(s.replace(a,b))
+PY
+}
+mutant_case "M55-1 against its intact test" killed
+plant internal/wardryxproxy/proxy_test.go 'if len(got.Signals) != 2 || !strings.Contains(string(got.Signals[0]), "caller.own") || ' 'if len(got.Signals) == 0 || len(got.Signals) > 1 && '
+mutant_case "M55-1 against a weakened test" SURVIVED
+plant internal/wardryxproxy/proxy.go '	canonicalKey(obj, "signals")
+' '	canonicalKey(obj, "signals") // moved
+'
+mutant_case "M55-1 whose anchor moved" STALE
+
 # --- ./scripts/coverage-floor.sh -------------------------------------------
 # The coverage floor reads a report the toolchain wrote, so its cases plant
 # reports in a scratch directory instead of mutating a tracked file: one per

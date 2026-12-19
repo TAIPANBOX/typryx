@@ -45,7 +45,7 @@ func (p *Proxy) writeMetrics(w io.Writer) {
 	// Known reasons start at zero, so rate() sees the first burst of a reason
 	// and not a series that first appears already counting.
 	noSignal, upstream := map[string]int64{}, map[string]int64{}
-	for _, k := range []string{"unanswered:timeout", "unanswered:backend_error", ReasonArgumentsTruncated, ReasonArgumentsOverCap} {
+	for _, k := range []string{"unanswered:timeout", "unanswered:backend_error", ReasonArgumentsTruncated, ReasonArgumentsOverCap, ReasonAmbiguousMember, ReasonTrailingData, ReasonNotSigned + ":signals_at_cap"} {
 		noSignal[k] = 0
 	}
 	for _, k := range []string{"upstream_timeout", "upstream_unreachable"} {

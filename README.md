@@ -13,7 +13,7 @@ and recorded.
 ![Go 1.27](https://img.shields.io/badge/Go-1.27-4493f8)
 ![one direct dependency](https://img.shields.io/badge/direct%20dependency-one-2dd4bf)
 ![license Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-9aa7b8)
-![tests](https://img.shields.io/badge/tests-1188-brightgreen)
+![tests](https://img.shields.io/badge/tests-1247-brightgreen)
 
 </div>
 
@@ -389,11 +389,21 @@ change. When the ask timeout and the broker's own wait are set apart, keep the b
 longer than the ask: with one shared 250 ms and no MCP value, `failmode open` would let a
 slow call through.
 
+wardryx reads the members of a decide body in any letter case, and of two that match one
+field it keeps the last. The proxy finds `tool_call`, `signals` and `run_id` the same way and
+appends its signal to the list wardryx reads. A body with two member names equal in any letter
+case (at the top level or inside the tool call), or with anything after its JSON object, is one
+the proxy cannot change without changing what wardryx reads: it goes on untouched, with no
+signal, counted as `not_signed:ambiguous_member` or `not_signed:trailing_data`. Such a body
+large enough to be scanned as it arrives is refused with a 413, with one exception: two
+`arguments` members in its tool call, of which the scanner keeps the last, as wardryx does.
+
 `TYPRYX_PROXY_METRICS_ADDR` (unset, off) names a second address where the proxy serves its
 counters in the Prometheus text format at `/metrics`: `typryx_proxy_decisions_total`,
 `typryx_proxy_signalled_total`, `typryx_proxy_no_signal_total{reason}` (for example
 `unanswered:timeout`, `unanswered:backend_error`, `skipped:arguments_truncated`,
-`skipped:arguments_over_cap`, `not_signed:signals_at_cap`), `typryx_proxy_asks_total`,
+`skipped:arguments_over_cap`, `not_signed:signals_at_cap`, `not_signed:ambiguous_member`,
+`not_signed:trailing_data`), `typryx_proxy_asks_total`,
 `typryx_proxy_upstream_failures_total{reason}` and the gauge
 `typryx_proxy_ask_timeout_seconds`. It is its own address because every path on the proxy's
 address belongs to wardryx. The counters carry no credential and nothing a request carried, so
@@ -436,31 +446,57 @@ template is the question typryx-evalset measured, word for word (CLAUDE.md invar
 39), and a sixth class is a new question that has to be measured before a signal built
 on it means anything. typryx-evalset's 69 `action.risk_class` test rows hold no
 firewall, access-control or network-restart call, so its 100% on that family says
-nothing about this kind of tool call either way. For an agent that manages routers,
-firewalls or switches, write the wardryx policy for that agent:
+nothing about this kind of tool call either way. A rule in typryx that matched tool
+names and arguments (a firewall zone, `network restart`) would not close the gap
+either: the same change goes through `sh -c`, base64, `ubus`, `ifdown`, another tool's
+name, or three calls that are each harmless alone, and a list that misses one reads as
+a guard. The hold belongs to wardryx, which reads the tool's name and not how its
+arguments are phrased. For an agent that manages routers, firewalls or switches, write
+two wardryx policies (wardryx 2.7 or later; `require_preview` is not in 2.6):
 
 ```yaml
-name: network-device-agents
-target: "agent://acme.example/netops/*"
-hold_if_signal:
-  name: action.risk_class
-  values: [reversible_change, destructive, external_send, financial]
-  min_probability: 0.5
-  when_absent: hold
-deny_tool: [exec]
+- name: netops-floor
+  target: "agent://acme.example/netops/*"
+  when_no_grant: hold
+  require_preview: true
+- name: netops-reads
+  target: "agent://acme.example/netops/*"
+  grant_tool: [uci_get, logread, ubus_list]
+  deny_tool: [exec]
+  hold_if_signal:
+    name: action.risk_class
+    values: [reversible_change, destructive, external_send, financial]
+    min_probability: 0.5
+    when_absent: hold
 ```
 
-- **Hold on `reversible_change` too.** For an agent like this nearly every write is a
-  reversible change, so this holds a router write for a person and lets a read
-  (`read_only`) through. A lower `min_probability` holds more; the value is the
-  operator's trade between calls held and calls missed.
+- **The floor holds every tool call nothing grants.** `when_no_grant: hold` waits for
+  a person on any tool `grant_tool` does not name, so `uci_apply` (and any write tool
+  added later) is held whatever typryx answered, and `require_preview` lets that person
+  grant it only after seeing its arguments: set `WARDRYX_PREVIEW_RECIPIENT`, or a held
+  call keeps no preview and can be denied but not granted. The floor judges a request
+  that carries a `tool_call`, so the enforcement point must send one (tokenfuse's broker
+  does). wardryx refuses `grant_tool` in the policy
+  that holds the floor, so the floor and the grant are two policies. Both
+  `when_no_grant` and `require_preview` are read from the policy file only, never
+  through `PUT /v1/policies`. The tool names in `grant_tool` are openwrt-mcp 0.5's
+  reads; grant your own server's.
+- **The signal is a second layer on the tools that are granted.** It holds a granted
+  call typryx classes as a change, `reversible_change` included, since for an agent
+  like this nearly every write is one. A lower `min_probability` holds more; the value
+  is the operator's trade between calls held and calls missed. `when_absent: hold` holds
+  a call that reached wardryx with no signal (a timeout, a spent cap, truncated
+  arguments).
 - **`deny_tool` reads a tool's name, never its arguments.** It refuses a whole tool,
   such as a shell `exec`, not one command run through it. Deny the tool when the agent
-  has no business running a shell; when it does, the hold above is what catches a
-  service restart run through it.
-- **`when_absent: hold`** holds a tool call that reached wardryx with no signal (a
-  timeout, a spent cap, truncated arguments). Leave wardryx's single-use approvals on
+  has no business running a shell; when it does, leave it out of `grant_tool` and the
+  floor holds every command run through it. Leave wardryx's single-use approvals on
   wherever it is set.
+
+`scripts/policy-recipe.sh` checks that every key this recipe writes is a field of
+wardryx's policy on `main` (keys, not values or nesting), and
+`TestTheNetworkDeviceRecipeHoldsTheFloorAndGrantsOnlyReads` checks its shape: floor and
+grant apart, the grant on a trust domain and granting no write.
 
 An operator who wants a class of their own (for example `security_change`) can point
 `TYPRYX_PROXY_TEMPLATE` at a template of their own: a choice template whose fields are
@@ -1226,7 +1262,7 @@ govulncheck ./...
 
 `gosec` and `govulncheck` also run in CI's `security` job; CLAUDE.md asks for them before every push.
 
-544 tests. That is the number of `func Test` functions in the suite. The badge's 1188
+557 tests. That is the number of `func Test` functions in the suite. The badge's 1247
 counts every `=== RUN` line, subtests included, and `scripts/readme-numbers.sh` measures
 both and fails if either stated number drifts. `go test ./... -race` covers every package;
 `internal/manifest` builds and starts the real binary to prove `components.json` against

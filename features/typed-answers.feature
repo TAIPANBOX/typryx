@@ -825,3 +825,79 @@ Feature: Typed answers, as an option a customer adds to the stack
     Given the built binary started with a metrics address and a decide request signed through it
     When the metrics address is read
     Then it counts one decision, one signalled and one ask, and shows no credential and no argument
+
+  # wardryx reads the members of a decide body in any letter case, and of two
+  # that differ only in case it keeps the last. The proxy has to find the same
+  # member wardryx will act on, or a caller's own signals are lost under the one
+  # the proxy appends.
+
+  # @test:TestASignalsKeyInAnotherLetterCaseKeepsTheCallersOwnSignals
+  Scenario: A caller's own signals under SIGNALS are kept when typryx's is appended
+    Given a decide request whose signals member is spelled in another letter case
+    When typryx answers in time
+    Then wardryx reads the caller's own signals followed by typryx's, not typryx's alone
+
+  # @test:TestTwoSignalsKeysDifferingInCaseAreNotSignedAndGoOnUntouched
+  Scenario: Two signals members that differ only in case get no signal
+    Given a decide request with signals and SIGNALS side by side
+    When it passes through the proxy
+    Then typryx is not asked, the body goes on untouched, and the decision is counted as not_signed:ambiguous_member
+
+  # @test:TestAnyTwoMembersEqualInLetterCaseGoOnUntouchedOnEveryPath
+  Scenario: Any two members equal in letter case leave the body untouched on every path
+    Given agent_id, chain_proven, approval_token, run_id or signals written twice in letter cases that wardryx reads as one field
+    When the call is signed, cut as truncated, over the arguments cap, or over it only by spaces
+    Then wardryx receives the body byte for byte, typryx is not asked, and the decision is counted as not_signed:ambiguous_member
+
+  # @test:TestTwoMembersEqualInLetterCaseInsideTheToolCallGoOnUntouched
+  Scenario: Two members equal in letter case inside the tool call leave the body untouched
+    Given a tool call with its name, target or arguments twice, or two tool call objects wardryx would merge
+    When it passes through the proxy
+    Then wardryx receives the body byte for byte and typryx is not asked
+
+  # @test:TestAnAmbiguousBodyWithNoNamedToolCallIsNotCountedAsADecision
+  Scenario: An ambiguous body whose tool call has no name is not a decision
+    Given a body with two members equal in letter case, or data after it, whose tool call is null or has a blank name
+    When it passes through the proxy
+    Then it goes on untouched and the decision count does not move
+
+  # @test:TestADecideBodyWithSomethingAfterItGoesOnUntouchedAndIsCounted
+  Scenario: A decide body with something after it gets no signal
+    Given a decide object followed by more JSON, which wardryx ignores
+    When it passes through the proxy
+    Then it goes on untouched and is counted as not_signed:trailing_data
+
+  # @test:TestALargeBodyWithTwoMembersEqualInLetterCaseIsRefused
+  Scenario: A large body with two members equal in letter case is refused
+    Given a body scanned as it arrives, with signals and SIGNALS side by side
+    When it reaches the proxy
+    Then it is refused with a 413 and never forwarded
+
+  # @test:TestNamesFoldExactlyAsEncodingJSONFoldsThem
+  Scenario: The proxy folds member names exactly as wardryx's decoder does
+    Given member names spelled with a dotted capital I, a long s, a Kelvin sign, or twice in one spelling
+    When each body passes through the proxy
+    Then a name encoding/json reads as another field is signed beside it, and one it reads as the same field leaves the body untouched
+
+  # @test:TestKeysInAnyLetterCaseNeverLoseWhatWardryxWouldRead
+  Scenario: Member names in any letter case never change what wardryx reads
+    Given decide bodies whose member names are flipped to random letter case, 300 seeds
+    When each passes through the proxy
+    Then wardryx reads the same run id and the same signals as before, plus typryx's one at the end
+
+  # A router write the backend classes reversible_change is signalled as that.
+  # Holding it is the policy's job: wardryx's floor holds every tool call nothing
+  # grants, and the README recipe for agents that manage network devices writes
+  # that floor with reads granted and reversible_change held.
+
+  # @test:TestARouterChangeClassedReversibleIsSignalledAsTheBackendAnsweredIt
+  Scenario: A firewall opening classed reversible is signalled as the backend answered it
+    Given a backend that classes a firewall opening and a network restart as reversible_change at 0.95, however the call is phrased
+    When each passes through the proxy
+    Then wardryx receives one signal, reversible_change at 0.95, and the proxy never rewrites the class
+
+  # @test:TestTheNetworkDeviceRecipeHoldsTheFloorAndGrantsOnlyReads
+  Scenario: The network-device policy recipe holds every write for a person
+    Given the README's recipe for agents that manage network devices
+    When its shape is read
+    Then the floor and the grant are separate policies on one target, the grant names a trust domain and no write tool, and the signal rule holds reversible_change and an absent signal
