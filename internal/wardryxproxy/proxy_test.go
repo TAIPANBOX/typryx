@@ -1605,6 +1605,9 @@ func TestTheMetricsExportEveryKnownReasonAtZero(t *testing.T) {
 		`typryx_proxy_no_signal_total{reason="unanswered:backend_error"} 0` + "\n",
 		`typryx_proxy_no_signal_total{reason="skipped:arguments_truncated"} 0` + "\n",
 		`typryx_proxy_no_signal_total{reason="skipped:arguments_over_cap"} 0` + "\n",
+		`typryx_proxy_no_signal_total{reason="not_signed:ambiguous_member"} 0` + "\n",
+		`typryx_proxy_no_signal_total{reason="not_signed:trailing_data"} 0` + "\n",
+		`typryx_proxy_no_signal_total{reason="not_signed:signals_at_cap"} 0` + "\n",
 		`typryx_proxy_upstream_failures_total{reason="upstream_timeout"} 0` + "\n",
 		`typryx_proxy_upstream_failures_total{reason="upstream_unreachable"} 0` + "\n",
 	} {
@@ -1647,8 +1650,8 @@ func TestTwoToolCallKeysDifferingInCaseAreNotSignedAndAreCounted(t *testing.T) {
 		t.Fatalf("typryx was asked %d time(s) about a body whose tool call is ambiguous", len(b.Asked))
 	}
 	st := r.p.Stats()
-	if st.Decisions != 1 || st.NoSignal[wardryxproxy.ReasonNotSigned+":ambiguous_tool_call"] != 1 {
-		t.Fatalf("stats %+v, want one decision counted as not_signed:ambiguous_tool_call", st)
+	if st.Decisions != 1 || st.NoSignal[wardryxproxy.ReasonAmbiguousMember] != 1 {
+		t.Fatalf("stats %+v, want one decision counted as not_signed:ambiguous_member", st)
 	}
 }
 
@@ -1731,8 +1734,8 @@ func TestTwoSignalsKeysDifferingInCaseAreNotSignedAndGoOnUntouched(t *testing.T)
 	if got := r.up.last(t).Body; !bytes.Equal(got, body) {
 		t.Fatalf("an ambiguous body was changed:\n%s", got)
 	}
-	if st := r.p.Stats(); st.Decisions != 1 || st.NoSignal[wardryxproxy.ReasonNotSigned+":ambiguous_signals"] != 1 || len(b.Asked) != 0 {
-		t.Fatalf("stats %+v, asked %d, want not_signed:ambiguous_signals and no ask", st, len(b.Asked))
+	if st := r.p.Stats(); st.Decisions != 1 || st.NoSignal[wardryxproxy.ReasonAmbiguousMember] != 1 || len(b.Asked) != 0 {
+		t.Fatalf("stats %+v, asked %d, want not_signed:ambiguous_member and no ask", st, len(b.Asked))
 	}
 }
 
@@ -1752,8 +1755,8 @@ func TestARunIDKeyInAnotherLetterCaseIsTheRunTheAskCarries(t *testing.T) {
 	r2 := newRig(t, rigOpts{back: b2})
 	two := bytes.Replace(decideBody(toolCall(`{}`)), []byte(`"run_id":"run-1"`), []byte(`"run_id":"run-a","Run_Id":"run-b"`), 1)
 	r2.do(t, "POST", "/v1/decide", decideHdr, two)
-	if len(b2.Asked) != 1 || b2.Asked[0].Question.RunID != "" {
-		t.Fatalf("asked %+v, want one ask with no run id when two members differ only in case", b2.Asked)
+	if len(b2.Asked) != 0 || !bytes.Equal(r2.up.last(t).Body, two) {
+		t.Fatalf("asked %d, body %s: two run ids that differ only in case must go on untouched, unasked", len(b2.Asked), r2.up.last(t).Body)
 	}
 }
 
@@ -1840,5 +1843,103 @@ func TestARouterChangeClassedReversibleIsSignalledAsTheBackendAnsweredIt(t *test
 				t.Fatalf("signal %+v, want the backend's own answer: action.risk_class reversible_change 0.95", sig)
 			}
 		})
+	}
+}
+
+// --- two members equal in any letter case, on every path (typryx#55) ---
+//
+// The proxy re-encodes a body through a map that sorts its keys, and wardryx
+// keeps the last of two members that match one field. So for any such pair,
+// whatever the proxy would do to the body (sign it, cut truncated arguments,
+// drop arguments over the cap, compact them) would change which one wardryx
+// reads. Each pair below, on each path, must reach wardryx byte for byte,
+// unasked, counted once as not_signed:ambiguous_member.
+
+func TestAnyTwoMembersEqualInLetterCaseGoOnUntouchedOnEveryPath(t *testing.T) {
+	pairs := map[string]string{
+		"agent_id":       `,"AGENT_ID":"agent://acme.example/support/other"`,
+		"chain_proven":   `,"chain_proven":true,"CHAIN_PROVEN":false`,
+		"approval_token": `,"approval_token":"tok1","APPROVAL_TOKEN":""`,
+		"run_id":         `,"RUN_ID":"run-b"`,
+		"signals":        `,"signals":[],"SIGNALS":[` + callerSignal + `]`,
+		"same spelling":  `,"signals":[` + callerSignal + `],"signals":[]`,
+		"long s":         `,"signals":[],"ſignals":[` + callerSignal + `]`,
+	}
+	calls := map[string]string{
+		"signed":         `{"name":"s3.delete_object","arguments":{"k":"v"},"target":"t"}`,
+		"truncated":      `{"name":"s3.delete_object","arguments":{"k":"v"},"arguments_truncated":true}`,
+		"over the cap":   `{"name":"s3.delete_object","arguments":` + argsOfSize(13<<10) + `}`,
+		"over by spaces": `{"name":"s3.delete_object","arguments":{"k":"` + strings.Repeat("v", 11<<10) + `"` + strings.Repeat(" ", 2<<10) + `}}`,
+	}
+	for pn, pair := range pairs {
+		for cn, call := range calls {
+			t.Run(pn+"/"+cn, func(t *testing.T) {
+				b := destructive()
+				r := newRig(t, rigOpts{back: b})
+				body := decideBody(`,"tool_call":` + call + pair)
+				r.do(t, "POST", "/v1/decide", decideHdr, body)
+				if got := r.up.last(t).Body; !bytes.Equal(got, body) {
+					t.Fatalf("the body changed on its way to wardryx:\n%.300s", got)
+				}
+				st := r.p.Stats()
+				if len(b.Asked) != 0 || st.Decisions != 1 || st.NoSignal[wardryxproxy.ReasonAmbiguousMember] != 1 {
+					t.Fatalf("asked %d, stats %+v, want one decision as not_signed:ambiguous_member", len(b.Asked), st)
+				}
+			})
+		}
+	}
+}
+
+func TestTwoMembersEqualInLetterCaseInsideTheToolCallGoOnUntouched(t *testing.T) {
+	for label, extra := range map[string]string{
+		"name then null":    `{"name":"exec","name":null,"arguments":{}}`,
+		"name in two cases": `{"name":"exec","NAME":"s3.list_buckets","arguments":{}}`,
+		"target then null":  `{"name":"exec","target":"prod","target":null}`,
+		"arguments twice":   `{"name":"exec","arguments":{"command":"rm -rf /"},"Arguments":{}}`,
+		"two tool calls":    `{"arguments":{"command":"rm -rf /"}},"tool_call":{"name":"exec"}`,
+	} {
+		t.Run(label, func(t *testing.T) {
+			b := destructive()
+			r := newRig(t, rigOpts{back: b})
+			body := decideBody(`,"tool_call":` + extra)
+			r.do(t, "POST", "/v1/decide", decideHdr, body)
+			if got := r.up.last(t).Body; !bytes.Equal(got, body) {
+				t.Fatalf("the body changed on its way to wardryx:\n%s", got)
+			}
+			if st := r.p.Stats(); len(b.Asked) != 0 || st.Decisions != 1 || st.NoSignal[wardryxproxy.ReasonAmbiguousMember] != 1 {
+				t.Fatalf("asked %d, stats %+v, want one decision as not_signed:ambiguous_member", len(b.Asked), st)
+			}
+		})
+	}
+}
+
+func TestADecideBodyWithSomethingAfterItGoesOnUntouchedAndIsCounted(t *testing.T) {
+	b := destructive()
+	r := newRig(t, rigOpts{back: b})
+	body := append(decideBody(toolCall(`{}`)), []byte(` {"x":1}`)...)
+	r.do(t, "POST", "/v1/decide", decideHdr, body)
+	if got := r.up.last(t).Body; !bytes.Equal(got, body) {
+		t.Fatalf("the body changed on its way to wardryx:\n%s", got)
+	}
+	if st := r.p.Stats(); len(b.Asked) != 0 || st.Decisions != 1 || st.NoSignal[wardryxproxy.ReasonTrailingData] != 1 {
+		t.Fatalf("asked %d, stats %+v, want one decision as not_signed:trailing_data", len(b.Asked), st)
+	}
+}
+
+func TestALargeBodyWithTwoMembersEqualInLetterCaseIsRefused(t *testing.T) {
+	b := destructive()
+	r := newRig(t, rigOpts{back: b})
+	// Arguments within the cap once compact, padded past the buffered bound
+	// with space: the one large body the proxy shortens rather than cuts.
+	body := decideBody(`,"tool_call":{"name":"s3.delete_object","arguments":{"k":"v"` + strings.Repeat(" ", 2<<20) + `}},"signals":[],"SIGNALS":[` + callerSignal + `]`)
+	req := httptest.NewRequest("POST", "/v1/decide", bytes.NewReader(body))
+	req.Header.Set("Authorization", bearerMarker)
+	rec := httptest.NewRecorder()
+	r.p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge || len(b.Asked) != 0 {
+		t.Fatalf("status %d, asked %d, want 413 and no ask", rec.Code, len(b.Asked))
+	}
+	if n := len(r.up.all()); n != 0 {
+		t.Fatalf("wardryx saw %d requests, want none", n)
 	}
 }

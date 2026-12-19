@@ -54,11 +54,11 @@ func recipePolicies(t *testing.T, y string) []map[string]string {
 	return out
 }
 
-// TestTheNetworkDeviceRecipeUsesOnlyKeysWardryxLoads checks the recipe's shape
+// TestTheNetworkDeviceRecipeHoldsTheFloorAndGrantsOnlyReads checks the recipe's shape
 // as wardryx's loader does (scripts/policy-recipe.sh checks its keys against
 // wardryx's own fields): the floor and the grant are separate policies, the
 // grant names a trust domain, and the signal rule holds reversible_change.
-func TestTheNetworkDeviceRecipeUsesOnlyKeysWardryxLoads(t *testing.T) {
+func TestTheNetworkDeviceRecipeHoldsTheFloorAndGrantsOnlyReads(t *testing.T) {
 	ps := recipePolicies(t, networkDeviceRecipe(t))
 	var floor, grant map[string]string
 	for _, p := range ps {

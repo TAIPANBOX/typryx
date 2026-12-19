@@ -670,19 +670,26 @@ in the plan.
     Every member the proxy reads or writes (`tool_call`, `signals`, `run_id`)
     is found in any letter case, as wardryx's encoding/json decoder finds it,
     and renamed to its own spelling before the body is re-encoded, so the
-    signal is appended to the list wardryx reads and a caller's own signals
-    are never shadowed by the appended one. Two members that differ only in
-    case are not signed (`not_signed:ambiguous_tool_call`,
-    `not_signed:ambiguous_signals`) and two `run_id`s give the ask no run id,
-    since which one wardryx keeps is not something to guess. *(test:
+    signal is appended to the list wardryx reads. The proxy re-encodes through
+    a map that sorts its keys while wardryx keeps the last of two members that
+    match one field, so before anything re-encodes a decision, the body is read
+    as tokens: two member names equal under `strings.EqualFold` (the same
+    spelling included), at the top level or inside the tool call, or anything
+    after the JSON object, and it goes on byte for byte, unasked, counted as
+    `not_signed:ambiguous_member` or `not_signed:trailing_data`; a body of that
+    kind scanned as it arrives is refused with a 413. *(test:
     `TestAToolCallKeyInAnotherLetterCaseIsSignedToo`,
     `TestASignalsKeyInAnotherLetterCaseKeepsTheCallersOwnSignals` (red first:
     wardryx read typryx's signal alone),
     `TestASignalsKeyInAnotherLetterCaseAtTheCapIsNotSignedPastIt`,
     `TestTwoSignalsKeysDifferingInCaseAreNotSignedAndGoOnUntouched`,
     `TestARunIDKeyInAnotherLetterCaseIsTheRunTheAskCarries`,
+    `TestAnyTwoMembersEqualInLetterCaseGoOnUntouchedOnEveryPath` (seven pairs
+    on four paths), `TestTwoMembersEqualInLetterCaseInsideTheToolCallGoOnUntouched`,
+    `TestADecideBodyWithSomethingAfterItGoesOnUntouchedAndIsCounted`,
+    `TestALargeBodyWithTwoMembersEqualInLetterCaseIsRefused`,
     `TestKeysInAnyLetterCaseNeverLoseWhatWardryxWouldRead` (300 seeds) in
-    `internal/wardryxproxy`; gate: `scripts/proxy-mutants.sh`, M55-1 to M55-5)*
+    `internal/wardryxproxy`; gate: `scripts/proxy-mutants.sh`, M55-1 to M55-8)*
 
 41. **A call whose arguments were truncated is never asked about, and the
     proxy keeps no credential and no argument.** A tool call marked
@@ -884,9 +891,9 @@ in the plan.
     writes wardryx's deterministic floor (`when_no_grant: hold`,
     `require_preview`) with reads granted in a policy of their own and
     `reversible_change` held, and every key it writes is a field of wardryx's
-    policy on `main`. *(test:
+    policy on `main` (keys only: the shape is the test's). *(test:
     `TestARouterChangeClassedReversibleIsSignalledAsTheBackendAnsweredIt`,
-    `TestTheNetworkDeviceRecipeUsesOnlyKeysWardryxLoads` in
+    `TestTheNetworkDeviceRecipeHoldsTheFloorAndGrantsOnlyReads` in
     `internal/wardryxproxy`; gate: `scripts/policy-recipe.sh`, teeth in
     `scripts/gates-have-teeth.sh`; `scripts/proxy-mutants.sh` M22-1)*
 

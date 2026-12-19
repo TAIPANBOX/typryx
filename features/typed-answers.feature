@@ -841,7 +841,31 @@ Feature: Typed answers, as an option a customer adds to the stack
   Scenario: Two signals members that differ only in case get no signal
     Given a decide request with signals and SIGNALS side by side
     When it passes through the proxy
-    Then typryx is not asked, the body goes on untouched, and the decision is counted as not_signed:ambiguous_signals
+    Then typryx is not asked, the body goes on untouched, and the decision is counted as not_signed:ambiguous_member
+
+  # @test:TestAnyTwoMembersEqualInLetterCaseGoOnUntouchedOnEveryPath
+  Scenario: Any two members equal in letter case leave the body untouched on every path
+    Given agent_id, chain_proven, approval_token, run_id or signals written twice in letter cases that wardryx reads as one field
+    When the call is signed, cut as truncated, over the arguments cap, or over it only by spaces
+    Then wardryx receives the body byte for byte, typryx is not asked, and the decision is counted as not_signed:ambiguous_member
+
+  # @test:TestTwoMembersEqualInLetterCaseInsideTheToolCallGoOnUntouched
+  Scenario: Two members equal in letter case inside the tool call leave the body untouched
+    Given a tool call with its name, target or arguments twice, or two tool call objects wardryx would merge
+    When it passes through the proxy
+    Then wardryx receives the body byte for byte and typryx is not asked
+
+  # @test:TestADecideBodyWithSomethingAfterItGoesOnUntouchedAndIsCounted
+  Scenario: A decide body with something after it gets no signal
+    Given a decide object followed by more JSON, which wardryx ignores
+    When it passes through the proxy
+    Then it goes on untouched and is counted as not_signed:trailing_data
+
+  # @test:TestALargeBodyWithTwoMembersEqualInLetterCaseIsRefused
+  Scenario: A large body with two members equal in letter case is refused
+    Given a body scanned as it arrives, with signals and SIGNALS side by side
+    When it reaches the proxy
+    Then it is refused with a 413 and never forwarded
 
   # @test:TestKeysInAnyLetterCaseNeverLoseWhatWardryxWouldRead
   Scenario: Member names in any letter case never change what wardryx reads
@@ -860,8 +884,8 @@ Feature: Typed answers, as an option a customer adds to the stack
     When each passes through the proxy
     Then wardryx receives one signal, reversible_change at 0.95, and the proxy never rewrites the class
 
-  # @test:TestTheNetworkDeviceRecipeUsesOnlyKeysWardryxLoads
-  Scenario: The network-device policy recipe is one wardryx can load
+  # @test:TestTheNetworkDeviceRecipeHoldsTheFloorAndGrantsOnlyReads
+  Scenario: The network-device policy recipe holds every write for a person
     Given the README's recipe for agents that manage network devices
-    When its keys are checked against wardryx's own policy fields on main
-    Then every key is one wardryx reads, and a recipe that is gone measures nothing and fails
+    When its shape is read
+    Then the floor and the grant are separate policies on one target, the grant names a trust domain and no write tool, and the signal rule holds reversible_change and an absent signal

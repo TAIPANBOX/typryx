@@ -50,6 +50,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/TAIPANBOX/typryx/internal/door"
 	"github.com/TAIPANBOX/typryx/internal/service"
@@ -117,6 +118,17 @@ const (
 	// cannot be added to (a target that is not text, signals that are not a
 	// list or already at wardryx's cap). typryx is not asked.
 	ReasonNotSigned = "not_signed"
+	// ReasonAmbiguousMember counts a decide body with two member names that
+	// are equal in any letter case, at the top level or inside its tool call.
+	// wardryx keeps the last of two such members and merges two tool call
+	// objects; the proxy re-encodes through a map that sorts its keys, so it
+	// cannot change such a body without changing what wardryx reads. It goes
+	// on untouched, with no signal.
+	ReasonAmbiguousMember = ReasonNotSigned + ":ambiguous_member"
+	// ReasonTrailingData counts a decide body with something after its JSON
+	// object. wardryx reads the first value and ignores the rest; the proxy
+	// does not guess, and forwards it untouched with no signal.
+	ReasonTrailingData = ReasonNotSigned + ":trailing_data"
 
 	// reasonTimeout is the no-signal class of an ask that ran out of its time.
 	reasonTimeout = ReasonUnanswered + ":timeout"
@@ -380,6 +392,12 @@ func (p *Proxy) signLarge(r *http.Request, agent string, head []byte) int {
 	if !res.SawArgs || json.Unmarshal(res.Body, &obj) != nil {
 		return http.StatusRequestEntityTooLarge
 	}
+	// Two members equal in any letter case: the proxy cannot shorten such a
+	// body without changing what wardryx reads, and wardryx refuses one this
+	// large anyway.
+	if unreadable(res.Body, false) != "" {
+		return http.StatusRequestEntityTooLarge
+	}
 	if present, ambiguous := canonicalCall(obj); !present || ambiguous || !namedCall(obj["tool_call"]) {
 		return http.StatusRequestEntityTooLarge
 	}
@@ -439,22 +457,22 @@ type toolCall struct {
 // A request whose tool call has a name is a decision, and each decision is
 // counted once, with its outcome, when rewrite returns.
 func (p *Proxy) rewrite(ctx context.Context, agent string, body []byte, argsDropped bool) ([]byte, bool) {
+	first, trailing := firstValue(body)
 	var obj map[string]json.RawMessage
-	if json.Unmarshal(body, &obj) != nil || obj == nil {
+	if json.Unmarshal(first, &obj) != nil || obj == nil {
 		return nil, false
 	}
-	present, ambiguous := canonicalCall(obj)
-	if !present {
+	if !hasMember(obj, "tool_call") {
 		return nil, false
 	}
-	if ambiguous {
-		// Two members that differ only in case: which one wardryx reads is not
-		// something to guess, so no signal is added, and the decision is counted.
-		reason := ReasonNotSigned + ":ambiguous_tool_call"
+	// From here the body is a decision. A body the proxy cannot read exactly
+	// as wardryx reads it goes on untouched, before anything re-encodes it.
+	if reason := unreadable(first, trailing); reason != "" {
 		p.noSignalFor(reason)
 		p.record(reason)
 		return nil, false
 	}
+	canonicalCall(obj)
 	rawCall := obj["tool_call"]
 	var tc toolCall
 	if json.Unmarshal(rawCall, &tc) != nil {
@@ -522,13 +540,10 @@ func (p *Proxy) rewrite(ctx context.Context, agent string, body []byte, argsDrop
 	if len(args) == 0 || bytes.Equal(args, []byte("null")) {
 		args = []byte("{}")
 	}
-	// wardryx reads "signals" in any letter case, and of two members that
-	// differ only in case it keeps the last. The signal is appended to the one
-	// member wardryx reads, so a caller's own signals are never dropped; with
-	// two of them, which list wardryx would read is not something to guess.
-	if _, ambiguous := canonicalKey(obj, "signals"); ambiguous {
-		return notSigned("ambiguous_signals")
-	}
+	// wardryx reads "signals" in any letter case. The signal is appended to
+	// that member, renamed to its own spelling, so a caller's own signals are
+	// never shadowed by the appended list.
+	canonicalKey(obj, "signals")
 	var existing []json.RawMessage
 	if s := bytes.TrimSpace(obj["signals"]); len(s) > 0 && !bytes.Equal(s, []byte("null")) {
 		if json.Unmarshal(s, &existing) != nil {
@@ -549,7 +564,8 @@ func (p *Proxy) rewrite(ctx context.Context, agent string, body []byte, argsDrop
 	}
 	runID := ""
 	var rid string
-	if _, ambiguous := canonicalKey(obj, "run_id"); !ambiguous && json.Unmarshal(obj["run_id"], &rid) == nil && door.ValidRunID(rid) {
+	canonicalKey(obj, "run_id")
+	if json.Unmarshal(obj["run_id"], &rid) == nil && door.ValidRunID(rid) {
 		runID = rid
 	}
 
@@ -630,9 +646,9 @@ func canonicalCall(obj map[string]json.RawMessage) (present, ambiguous bool) {
 // canonicalKey is canonicalCall for any top-level member wardryx reads: a
 // single member whose name is key in another letter case is renamed to key in
 // obj, and two or more that differ only in case are ambiguous and left alone.
-// Every member the proxy reads or writes goes through it, so the member the
-// proxy reads is the member wardryx reads, and a member the proxy writes never
-// sits beside one in another case that wardryx would read instead.
+// rewrite has already refused a body with two such members (unreadable), so
+// there it only renames, and the member the proxy reads or writes is the one
+// wardryx reads.
 func canonicalKey(obj map[string]json.RawMessage, key string) (present, ambiguous bool) {
 	var keys []string
 	for k := range obj {
@@ -651,6 +667,116 @@ func canonicalKey(obj map[string]json.RawMessage, key string) (present, ambiguou
 		return true, false
 	}
 	return true, true
+}
+
+// hasMember says obj has a member whose name is key in any letter case.
+func hasMember(obj map[string]json.RawMessage, key string) bool {
+	for k := range obj {
+		if strings.EqualFold(k, key) {
+			return true
+		}
+	}
+	return false
+}
+
+// firstValue returns the first JSON value in body, and whether anything but
+// space follows it. wardryx decodes the first value of a decide body and
+// ignores what follows; json.Unmarshal would refuse the whole body instead.
+func firstValue(body []byte) (first []byte, trailing bool) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	var raw json.RawMessage
+	if dec.Decode(&raw) != nil {
+		return body, false
+	}
+	return raw, len(bytes.TrimSpace(body[dec.InputOffset():])) > 0
+}
+
+// unreadable gives the reason the proxy cannot change obj, a decide body's
+// first JSON value, without changing what wardryx reads from it, or "" when it
+// can. Two member names equal in any letter case, at the top level or inside
+// any member that is the tool call, make it ambiguous: wardryx keeps the last
+// of two top-level members and merges two tool call objects, while the proxy
+// reads a map that keeps one and re-encodes its keys sorted, which reorders
+// such a pair. Something after the object makes it trailing.
+func unreadable(obj []byte, trailing bool) string {
+	if trailing {
+		return ReasonTrailingData
+	}
+	top, ok := memberNames(obj)
+	if !ok || foldTwice(top) {
+		return ReasonAmbiguousMember
+	}
+	for _, m := range top {
+		if strings.EqualFold(m.name, "tool_call") {
+			if inner, ok := memberNames(m.value); ok && foldTwice(inner) {
+				return ReasonAmbiguousMember
+			}
+		}
+	}
+	return ""
+}
+
+// member is one name and its raw value, in the order a JSON object holds them.
+type member struct {
+	name  string
+	value json.RawMessage
+}
+
+// memberNames lists the members of the JSON object b in order, duplicates
+// kept, or says b is not an object.
+func memberNames(b []byte) ([]member, bool) {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return nil, false
+	}
+	var out []member
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		name, ok := t.(string)
+		if !ok {
+			return nil, false
+		}
+		var v json.RawMessage
+		if dec.Decode(&v) != nil {
+			return nil, false
+		}
+		out = append(out, member{name, v})
+	}
+	return out, true
+}
+
+// foldTwice says two of ms have names equal in any letter case, the same
+// spelling included, by strings.EqualFold, which is how encoding/json matches
+// a name to a field. It is linear in the number of members.
+func foldTwice(ms []member) bool {
+	seen := make(map[string]bool, len(ms))
+	for _, m := range ms {
+		k := foldKey(m.name)
+		if seen[k] {
+			return true
+		}
+		seen[k] = true
+	}
+	return false
+}
+
+// foldKey maps every rune of s to the least rune of its simple case-folding
+// orbit, so foldKey(a) == foldKey(b) exactly when strings.EqualFold(a, b).
+func foldKey(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		least := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < least {
+				least = f
+			}
+		}
+		b.WriteRune(least)
+	}
+	return b.String()
 }
 
 // withCall sets obj's tool_call to rawCall with its arguments replaced: by
